@@ -1,5 +1,7 @@
 """Core workload, placement, and cross-configuration APIs."""
 
+from .analyze import AnalysisReport, ExecutiveSummary, analyze
+
 from .collectives import (
     CollectiveTraffic,
     MessageSemantics,
@@ -79,9 +81,11 @@ from .validate import ValidatedConfiguration, validate_configuration
 from .workload import WorkloadSeries, build_workload_series
 
 __all__ = [
+    "AnalysisReport",
     "CollectiveTraffic",
     "EventTopology",
     "EventSourceEvidence",
+    "ExecutiveSummary",
     "GroupTopologyEvidence",
     "KVLayout",
     "KVByteBreakdown",
@@ -109,6 +113,7 @@ __all__ = [
     "ValidatedConfiguration",
     "WorkloadSeries",
     "axis_group",
+    "analyze",
     "allocate_pages",
     "build_kv_layout",
     "build_cp_events",
