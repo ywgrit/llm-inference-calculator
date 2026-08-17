@@ -49,3 +49,23 @@ def test_build_report_delegates_to_core_analyze(monkeypatch) -> None:
     assert captured["workload"].batch == 2
     assert captured["parallel"].tp == 2
     assert captured["topology"].nodes == 2
+
+
+def test_launch_uses_headless_mode_without_first_run_prompt(monkeypatch) -> None:
+    from kvcalc import web
+
+    captured: dict[str, object] = {}
+
+    class Completed:
+        returncode = 0
+
+    def fake_run(argv, *, check):
+        captured.update(argv=argv, check=check)
+        return Completed()
+
+    monkeypatch.setattr(web.subprocess, "run", fake_run)
+
+    assert web.launch() == 0
+    assert "--server.headless=true" in captured["argv"]
+    assert "--browser.gatherUsageStats=false" in captured["argv"]
+    assert captured["check"] is False

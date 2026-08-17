@@ -156,7 +156,18 @@ def main() -> None:
 def launch() -> int:
     """Start Streamlit through the installed optional dependency."""
 
-    return subprocess.run([sys.executable, "-m", "streamlit", "run", str(Path(__file__).resolve())], check=False).returncode
+    return subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "streamlit",
+            "run",
+            str(Path(__file__).resolve()),
+            "--server.headless=true",
+            "--browser.gatherUsageStats=false",
+        ],
+        check=False,
+    ).returncode
 
 
 if __name__ == "__main__":  # pragma: no cover - Streamlit executes this entry point
