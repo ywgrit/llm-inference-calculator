@@ -1,0 +1,322 @@
+from dataclasses import FrozenInstanceError, replace
+from decimal import Decimal
+
+import pytest
+
+from kvcalc.core import (
+    ParallelCommunicationEvent,
+    build_tp_events,
+    tp_events_for_uniform_decode,
+    validate_configuration,
+)
+from kvcalc.domain.model import (
+    ConfigError,
+    DataType,
+    ModelConfig,
+    MoEConfig,
+    ParallelConfig,
+    StandardAttention,
+    TopologyConfig,
+    WorkloadConfig,
+)
+from kvcalc.domain.results import ResultClass
+
+
+def _validated(
+    *,
+    layers=5,
+    hidden_size=16,
+    activation_dtype=DataType.BF16,
+    kv_dtype=DataType.FP8,
+    workload=None,
+    parallel=None,
+    moe=False,
+    series=None,
+):
+    parallel = parallel or ParallelConfig(tp=2, pp=2, replicas=2)
+    model = ModelConfig(
+        name="test-model",
+        num_layers=layers,
+        hidden_size=hidden_size,
+        attention=StandardAttention(num_query_heads=2, num_kv_heads=2),
+        activation_dtype=activation_dtype,
+        kv_dtype=kv_dtype,
+        moe=MoEConfig(routed_experts=4, top_k=2, dense_layers=1, shared_experts=0)
+        if moe
+        else None,
+    )
+    topology = TopologyConfig(
+        nodes=max(1, parallel.required_gpus),
+        gpus_per_node=1,
+        intra_node_bandwidth_bytes_per_s=Decimal("900000000000"),
+        inter_node_bandwidth_bytes_per_s=Decimal("100000000000"),
+    )
+    return validate_configuration(
+        model,
+        workload or WorkloadConfig(batch=4, prompt=8, generate=3),
+        parallel,
+        topology,
+        series=series,
+    )
+
+
+def _event(report, *, phase, stage, boundary, primitive="allreduce"):
+    return next(
+        event
+        for event in report.events
+        if (
+            event.phase,
+            event.pipeline_stage,
+            event.boundary,
+            event.primitive,
+        )
+        == (phase, stage, boundary, primitive)
+    )
+
+
+def test_allreduce_profile_emits_two_named_families_with_stage_local_repeats() -> None:
+    validated = _validated(
+        layers=5,
+        parallel=ParallelConfig(tp=2, pp=2, replicas=2),
+    )
+
+    report = build_tp_events(validated)
+
+    assert len(report.events) == 2 * 2 * 2  # phases * PP stages * named boundaries
+    assert {(event.boundary, event.primitive) for event in report.events} == {
+        ("attention_output", "allreduce"),
+        ("mlp_output", "allreduce"),
+    }
+    assert _event(report, phase="prefill", stage=0, boundary="attention_output").invocations[
+        0
+    ].repeat_count == 3
+    assert _event(report, phase="prefill", stage=1, boundary="attention_output").invocations[
+        0
+    ].repeat_count == 2
+
+
+def test_tp_payload_uses_local_active_tokens_and_distinct_group_multiplicity() -> None:
+    validated = _validated(
+        layers=2,
+        hidden_size=16,
+        workload=WorkloadConfig(batch=4, prompt=8, generate=0),
+        parallel=ParallelConfig(tp=2, pp=2, cp=2, ep=2, replicas=3),
+        moe=True,
+    )
+
+    event = _event(
+        build_tp_events(validated),
+        phase="prefill",
+        stage=0,
+        boundary="attention_output",
+    )
+    invocation = event.invocations[0]
+
+    # One EP rank owns two requests; one CP rank owns half of each 8-token prompt.
+    assert invocation.active_tokens == 8
+    assert invocation.element_count == 8 * 16
+    assert invocation.element_bytes == 2
+    assert event.group_size == 2
+    assert event.group_multiplicity == 3 * 2 * 2
+    assert event.one_group_aggregate_injected_bytes == invocation.traffic.aggregate_injected_bytes
+    assert (
+        event.cluster_aggregate_injected_bytes
+        == event.one_group_aggregate_injected_bytes * event.group_multiplicity
+    )
+
+
+def test_reduce_scatter_allgather_profile_emits_two_of_each_per_layer() -> None:
+    validated = _validated(
+        layers=3,
+        workload=WorkloadConfig(batch=4, prompt=8, generate=0),
+        parallel=ParallelConfig(tp=2, tp_profile="reduce_scatter_allgather"),
+    )
+
+    report = build_tp_events(validated)
+
+    assert {(event.boundary, event.primitive) for event in report.events} == {
+        ("attention_output", "allgather"),
+        ("attention_output", "reducescatter"),
+        ("mlp_output", "allgather"),
+        ("mlp_output", "reducescatter"),
+    }
+    assert sum(event.launch_count for event in report.events if event.primitive == "allgather") == 6
+    assert sum(event.launch_count for event in report.events if event.primitive == "reducescatter") == 6
+
+
+def test_decode_forward_steps_remain_separate_invocations() -> None:
+    validated = _validated(
+        layers=1,
+        workload=WorkloadConfig(batch=4, prompt=8, generate=4),
+        parallel=ParallelConfig(tp=2),
+    )
+
+    event = _event(
+        build_tp_events(validated),
+        phase="decode",
+        stage=0,
+        boundary="attention_output",
+    )
+
+    assert [invocation.workload_index for invocation in event.invocations] == [0, 1, 2]
+    assert [invocation.element_count for invocation in event.invocations] == [64, 64, 64]
+    assert event.launch_count == 3
+
+
+def test_llama8_decode_step_tp8_is_28_mib_per_rank() -> None:
+    report = tp_events_for_uniform_decode(
+        layers=32,
+        batch=32,
+        steps=1,
+        hidden_size=4096,
+        element_bytes=2,
+        tp=8,
+        profile="allreduce",
+    )
+
+    assert report.send_bytes_per_rank == 28 * 1024**2
+    assert len(report.events) == 2
+    assert all(len(event.invocations) == 1 for event in report.events)
+
+
+def test_tp_uses_activation_dtype_not_kv_dtype() -> None:
+    validated = _validated(
+        layers=1,
+        hidden_size=16,
+        activation_dtype=DataType.FP32,
+        kv_dtype=DataType.FP8,
+        workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+        parallel=ParallelConfig(tp=2),
+    )
+
+    invocation = _event(
+        build_tp_events(validated),
+        phase="prefill",
+        stage=0,
+        boundary="attention_output",
+    ).invocations[0]
+
+    assert invocation.element_bytes == 4
+    assert invocation.traffic.message_bytes == 2 * 8 * 16 * 4
+
+
+def test_tp_collective_padding_follows_parallel_config() -> None:
+    workload = WorkloadConfig(batch=1, prompt=1, generate=0)
+    padded = _validated(
+        layers=1,
+        hidden_size=10,
+        workload=workload,
+        parallel=ParallelConfig(
+            tp=4,
+            kv_head_policy="replicate_to_divisible",
+            collective_padding=True,
+        ),
+    )
+
+    invocation = _event(
+        build_tp_events(padded),
+        phase="prefill",
+        stage=0,
+        boundary="attention_output",
+    ).invocations[0]
+
+    assert invocation.traffic.input_elements == 10
+    assert invocation.traffic.padded_elements == 12
+    assert invocation.traffic.padding_bytes == 4
+
+    strict = _validated(
+        layers=1,
+        hidden_size=10,
+        workload=workload,
+        parallel=ParallelConfig(
+            tp=4,
+            kv_head_policy="replicate_to_divisible",
+            collective_padding=False,
+        ),
+    )
+    with pytest.raises(ConfigError, match="elements.*divisible.*ranks"):
+        build_tp_events(strict)
+
+
+def test_tp_one_returns_an_exact_empty_report() -> None:
+    report = build_tp_events(
+        _validated(
+            layers=1,
+            workload=WorkloadConfig(batch=1, prompt=1),
+            parallel=ParallelConfig(tp=1),
+        )
+    )
+
+    assert report.dimension == "tp"
+    assert report.events == ()
+    assert report.send_bytes_per_rank == 0
+    assert report.cluster_aggregate_injected_bytes == 0
+    assert report.result_class is ResultClass.EXACT
+    assert any("tp=1" in assumption for assumption in report.assumptions)
+
+
+def test_parallel_events_are_deeply_immutable_and_derived_totals_reconcile() -> None:
+    event = _event(
+        build_tp_events(
+            _validated(
+                layers=1,
+                workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+                parallel=ParallelConfig(tp=2),
+            )
+        ),
+        phase="prefill",
+        stage=0,
+        boundary="attention_output",
+    )
+
+    assert isinstance(event, ParallelCommunicationEvent)
+    assert isinstance(event.invocations, tuple)
+    assert event.send_bytes_per_rank == sum(
+        item.repeat_count * item.traffic.send_bytes_per_rank for item in event.invocations
+    )
+    assert event.recv_bytes_per_rank == sum(
+        item.repeat_count * item.traffic.recv_bytes_per_rank for item in event.invocations
+    )
+    assert event.result_class is ResultClass.EXACT
+    assert event.formula and event.substitution and event.assumptions and event.boundaries
+    with pytest.raises(FrozenInstanceError):
+        event.group_multiplicity = 99
+    with pytest.raises(TypeError):
+        event.invocations[0] = event.invocations[0]
+
+
+def test_report_per_rank_total_is_the_exact_worst_pipeline_stage_not_a_stage_sum() -> None:
+    report = build_tp_events(
+        _validated(
+            layers=5,
+            workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+            parallel=ParallelConfig(tp=2, pp=2),
+        )
+    )
+    stage_send = tuple(
+        sum(event.send_bytes_per_rank for event in report.events if event.pipeline_stage == stage)
+        for stage in range(2)
+    )
+
+    assert stage_send[0] > stage_send[1]
+    assert report.send_bytes_by_pipeline_stage == stage_send
+    assert report.send_bytes_per_rank == max(stage_send)
+    assert report.send_bytes_per_rank != sum(stage_send)
+
+
+def test_arbitrarily_large_event_totals_keep_exact_bounded_audit_text() -> None:
+    huge_hidden = 10**5000
+
+    report = tp_events_for_uniform_decode(
+        layers=1,
+        batch=1,
+        steps=1,
+        hidden_size=huge_hidden,
+        element_bytes=2,
+        tp=2,
+        profile="allreduce",
+    )
+
+    assert report.send_bytes_per_rank == 4 * huge_hidden
+    assert hex(report.send_bytes_per_rank) in report.substitution
+    assert all(hex(event.send_bytes_per_rank) in event.substitution for event in report.events)

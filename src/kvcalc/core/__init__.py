@@ -40,6 +40,14 @@ from .paging import (
     allocate_pages,
     calculate_kv_report,
 )
+from .parallelism import (
+    ParallelCommunicationEvent,
+    ParallelEventInvocation,
+    ParallelEventReport,
+    build_pp_events,
+    build_tp_events,
+    tp_events_for_uniform_decode,
+)
 from .validate import ValidatedConfiguration, validate_configuration
 from .workload import WorkloadSeries, build_workload_series
 
@@ -51,6 +59,9 @@ __all__ = [
     "KVPlacementReport",
     "MessageSemantics",
     "PageAllocation",
+    "ParallelCommunicationEvent",
+    "ParallelEventInvocation",
+    "ParallelEventReport",
     "RankCoord",
     "RankBudget",
     "RankKVRow",
@@ -61,6 +72,8 @@ __all__ = [
     "axis_group",
     "allocate_pages",
     "build_kv_layout",
+    "build_pp_events",
+    "build_tp_events",
     "build_workload_series",
     "calculate_kv_report",
     "cp_sequence_ranges",
@@ -78,6 +91,7 @@ __all__ = [
     "ring_allreduce",
     "ring_reducescatter",
     "standard_bytes_per_token",
+    "tp_events_for_uniform_decode",
     "uniform_pairwise_alltoall",
     "validate_configuration",
 ]
