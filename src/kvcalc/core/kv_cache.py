@@ -559,6 +559,12 @@ def _validate_replicate_to_divisible(
 
     _require_equal(
         "intermediates.local_kv_heads",
+        local_heads,
+        (kv_heads + layout.tp_degree - 1) // layout.tp_degree,
+        "ceil(intermediates.kv_heads / tp_degree)",
+    )
+    _require_equal(
+        "intermediates.local_kv_heads",
         layout.local_elements_per_token_per_layer,
         2 * local_heads * head_dim,
         "the local KV element layout",

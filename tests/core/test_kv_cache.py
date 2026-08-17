@@ -397,21 +397,44 @@ def test_direct_replicated_absorbed_layout_requires_each_rank_to_store_the_logic
 def test_direct_replicate_to_divisible_layout_accepts_consistent_head_inflation():
     layout = _direct_layout(
         tp_behavior="replicate_to_divisible",
+        logical_elements_per_token=12,
+        logical_bytes_per_token=24,
+        elements_per_token_per_layer=6,
+        bytes_per_token_per_layer=12,
         local_elements_per_token_per_layer=4,
         local_bytes_per_token_per_layer=8,
         stored_cluster_elements_per_layer=8,
         stored_cluster_bytes_per_layer=16,
         intermediates={
             "element_bytes": 2,
-            "kv_heads": 2,
+            "kv_heads": 3,
             "head_dim": 1,
             "local_kv_heads": 2,
             "stored_cluster_kv_heads": 4,
-            "replicated_kv_heads": 2,
+            "replicated_kv_heads": 1,
         },
     )
 
-    assert layout.stored_cluster_elements_per_layer - layout.elements_per_token_per_layer == 4
+    assert layout.stored_cluster_elements_per_layer - layout.elements_per_token_per_layer == 2
+
+
+def test_direct_replicate_to_divisible_layout_rejects_over_replication_beyond_ceiling():
+    with pytest.raises(ConfigError, match="intermediates.local_kv_heads"):
+        _direct_layout(
+            tp_behavior="replicate_to_divisible",
+            local_elements_per_token_per_layer=4,
+            local_bytes_per_token_per_layer=8,
+            stored_cluster_elements_per_layer=8,
+            stored_cluster_bytes_per_layer=16,
+            intermediates={
+                "element_bytes": 2,
+                "kv_heads": 2,
+                "head_dim": 1,
+                "local_kv_heads": 2,
+                "stored_cluster_kv_heads": 4,
+                "replicated_kv_heads": 2,
+            },
+        )
 
 
 def test_direct_replicate_to_divisible_layout_rejects_cluster_smaller_than_logical():
