@@ -150,7 +150,7 @@ MoE fields:
 - PagedAttention block size;
 - optional per-GPU KV-cache budget in bytes.
 
-Uniform generation assumes all requests remain active for the requested generation length. Per-request generation lengths derive the exact active-batch count at each decode invocation. An explicit active-batch trace is available for schedulers whose admission/retirement behavior cannot be represented by fixed per-request lengths.
+Uniform generation assumes all requests remain active for the requested generation length. Per-request generation lengths derive the exact active-batch count at each decode invocation. An explicit active-batch trace is available for schedulers whose admission/retirement behavior cannot be represented by fixed per-request lengths. It may coexist with per-request generation lengths: request lengths still determine KV population and reservation, while the trace overrides only the communication invocation series. The trace length defines that series and its values may rise to represent scheduler admission, provided every value is positive and no larger than the configured maximum active batch.
 
 The observation point removes a common off-by-one ambiguity:
 
@@ -352,7 +352,7 @@ The cache layout determines the KV block size, so GQA/MQA/MLA effects remain vis
 
 PD transfer sends the prompt's KV cache once from prefill workers to decode workers. Effective mode transfers occupied KV elements; allocated mode transfers whole cache blocks.
 
-PD mode contains two separately placed but identically shaped rank lattices. The user supplies ordered prefill-node and decode-node lists. Ranks are placed contiguously over each list using the canonical `(pp, cp, ep, tp)` order. The first release requires equal TP/PP/EP/CP degrees, cache dtype, cache mode, paging layout, and layer assignment on both sides. Corresponding logical shard coordinates communicate one-to-one, producing one P2P event per non-empty shard. Link scope follows the source and destination node of that pair.
+PD mode contains two separately placed but identically shaped rank lattices. The user supplies ordered prefill-node and decode-node lists. Ranks are placed contiguously over each list using the canonical `(pp, cp, ep, tp)` order. The first release supports one deployment replica in PD mode and rejects `replicas != 1`. It requires equal TP/PP/EP/CP degrees, cache dtype, cache mode, paging layout, and layer assignment on both sides. Corresponding logical shard coordinates communicate one-to-one, producing one P2P event per non-empty shard. Link scope follows the source and destination node of that pair.
 
 Prefill and decode node lists may not overlap in strict disaggregated mode and must provide enough GPU slots for their respective lattices. Total PD payload sums all shard sends and therefore equals the selected effective or allocated physical cache across one prefill replica, including any explicitly reported MLA TP replication or page padding. Resharding, multicast deduplication, compression, RDMA registration, metadata, and overlap are boundaries rather than hidden constants.
 
@@ -437,6 +437,8 @@ Initial hardware presets:
 - generic PCIe Gen5 x16 node;
 - NDR 400 Gb/s InfiniBand and 400 GbE/RoCE inter-node links.
 
+Node and network presets remain independently reusable. Deployment-profile presets such as `h100-sxm-ndr400` reference one node preset and one network preset, which is the value accepted by the CLI's `--hardware` option. Manual topology flags override individual resolved fields and are listed in the report.
+
 Every JSON preset includes source URL, source revision or access date, advertised direction convention, and notes. Hardware presets store nominal bandwidth separately from the default efficiency. The default efficiency is deliberately conservative and always editable; it is not a claimed benchmark.
 
 The program validates preset schema at test time. Updating a preset is a data change with a reviewable provenance diff.
@@ -445,7 +447,7 @@ The program validates preset schema at test time. Updating a preset is a data ch
 
 Validation rejects, with actionable messages:
 
-- non-positive sizes, lengths, parallel degrees, bandwidths, or block sizes;
+- non-positive sizes, prompt lengths, parallel degrees, bandwidths, or block sizes; generated-token counts may be zero to represent prefill-only analysis but may not be negative;
 - hidden size not divisible by query heads when head dimension is inferred;
 - invalid strict KV-head/TP divisibility;
 - PP degree greater than layer count unless an explicit empty-stage policy is added;
@@ -460,7 +462,7 @@ Validation rejects, with actionable messages:
 - efficiencies outside `(0, 1]`;
 - collective chunk elements not divisible by group size when padding is disabled;
 - unsupported uneven cross-node group placement;
-- inconsistent per-request prompt/generation lists or active-batch traces;
+- inconsistent per-request prompt/generation lists, or active-batch traces containing non-positive values or values above the configured maximum active batch;
 - PD node lists that overlap, lack slots, or describe different source/destination lattice shapes.
 
 No fallback changes a parallel degree, layout, dtype, or algorithm. CLI errors identify the field and suggest a valid alternative. Streamlit disables analysis until the same domain validation succeeds.
@@ -480,7 +482,7 @@ Tests use `pytest` and follow test-first development.
 ### Properties
 
 - Standard and MLA effective cache scale linearly with tokens and local layers.
-- MQA/GQA/MHA ratios follow KV-head ratios when other fields match.
+- MHA, GQA, and MQA each pass end-to-end analysis, and their ratios follow KV-head ratios when other fields match.
 - FP8/INT8 cache occupies half of BF16/FP16 for the same element layout.
 - Ring collective traffic is zero at group size one and matches closed-form totals otherwise.
 - Strict collectives reject non-divisible element counts; padded collectives report exact padding and integer traffic.
