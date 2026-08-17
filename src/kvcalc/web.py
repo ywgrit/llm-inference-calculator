@@ -140,6 +140,7 @@ def main() -> None:
             nodes = st.number_input("Nodes", min_value=1, value=1, step=1)
             cache_mode = None
             manual_model = None
+            input_valid = True
             if model_id == "deepseek-v3":
                 cache_mode = st.selectbox("DeepSeek MLA Cache mode", ["absorbed", "naive"])
             elif model_id == "manual":
@@ -157,29 +158,31 @@ def main() -> None:
                 kv_dtype = DataType(
                     st.selectbox("KV dtype", [item.value for item in DataType], index=2)
                 )
-                if attention_kind == "standard":
-                    kv_heads = int(
-                        st.number_input("KV heads", min_value=1, value=8, step=1)
-                    )
-                    manual_attention = StandardAttention(query_heads, kv_heads)
-                    manual_head_dim = None
-                else:
-                    kv_lora_rank = int(
-                        st.number_input("KV LoRA rank", min_value=1, value=512, step=1)
-                    )
-                    qk_nope = int(
-                        st.number_input("QK non-RoPE dim", min_value=1, value=128, step=1)
-                    )
-                    qk_rope = int(
-                        st.number_input("QK RoPE dim", min_value=1, value=64, step=1)
-                    )
-                    v_dim = int(st.number_input("V head dim", min_value=1, value=128, step=1))
-                    cache_mode = st.selectbox("MLA cache mode", ["absorbed", "naive"])
-                    manual_attention = MLAAttention(
-                        query_heads, kv_lora_rank, qk_nope, qk_rope, v_dim, cache_mode
-                    )
-                    manual_head_dim = qk_nope + qk_rope
                 try:
+                    if attention_kind == "standard":
+                        kv_heads = int(
+                            st.number_input("KV heads", min_value=1, value=8, step=1)
+                        )
+                        manual_attention = StandardAttention(query_heads, kv_heads)
+                        manual_head_dim = None
+                    else:
+                        kv_lora_rank = int(
+                            st.number_input("KV LoRA rank", min_value=1, value=512, step=1)
+                        )
+                        qk_nope = int(
+                            st.number_input("QK non-RoPE dim", min_value=1, value=128, step=1)
+                        )
+                        qk_rope = int(
+                            st.number_input("QK RoPE dim", min_value=1, value=64, step=1)
+                        )
+                        v_dim = int(
+                            st.number_input("V head dim", min_value=1, value=128, step=1)
+                        )
+                        cache_mode = st.selectbox("MLA cache mode", ["absorbed", "naive"])
+                        manual_attention = MLAAttention(
+                            query_heads, kv_lora_rank, qk_nope, qk_rope, v_dim, cache_mode
+                        )
+                        manual_head_dim = qk_nope + qk_rope
                     manual_model = ModelConfig(
                         name="manual",
                         num_layers=layers,
@@ -191,6 +194,7 @@ def main() -> None:
                         provenance="Explicit manual Web inputs.",
                     )
                 except ValueError as error:
+                    input_valid = False
                     st.error(f"手动模型参数无效：{error}")
 
             enable_pd = st.checkbox("启用 Prefill/Decode KV transfer (PD)")
@@ -204,21 +208,37 @@ def main() -> None:
                         int(value.strip()) for value in destination_text.split(",")
                     )
                 except ValueError:
+                    input_valid = False
                     st.error("PD nodes 必须是逗号分隔的整数。")
 
         report = None
         if st.button("计算", type="primary"):
-            try:
-                report = build_report(
-                    model_id=model_id, hardware_id=hardware_id, batch=int(batch), prompt=int(prompt),
-                    generate=int(generate), block_size=int(block_size), tp=int(tp), pp=int(pp), ep=int(ep),
-                    cp=int(cp), replicas=int(replicas), cache_mode=cache_mode, nodes=int(nodes),
-                    pd_source_nodes=pd_source_nodes,
-                    pd_destination_nodes=pd_destination_nodes,
-                    model_config=manual_model,
-                )
-            except (ValueError, TypeError) as error:
-                st.error(f"输入无法计算：{error}。请检查并行度、节点数及预设是否相容。")
+            if not input_valid:
+                st.error("请先修正上方输入错误，再运行计算。")
+            else:
+                try:
+                    report = build_report(
+                        model_id=model_id,
+                        hardware_id=hardware_id,
+                        batch=int(batch),
+                        prompt=int(prompt),
+                        generate=int(generate),
+                        block_size=int(block_size),
+                        tp=int(tp),
+                        pp=int(pp),
+                        ep=int(ep),
+                        cp=int(cp),
+                        replicas=int(replicas),
+                        cache_mode=cache_mode,
+                        nodes=int(nodes),
+                        pd_source_nodes=pd_source_nodes,
+                        pd_destination_nodes=pd_destination_nodes,
+                        model_config=manual_model,
+                    )
+                except (ValueError, TypeError) as error:
+                    st.error(
+                        f"输入无法计算：{error}。请检查并行度、节点数及预设是否相容。"
+                    )
         st.session_state["kvcalc_report"] = report or st.session_state.get("kvcalc_report")
 
     report = st.session_state.get("kvcalc_report")
