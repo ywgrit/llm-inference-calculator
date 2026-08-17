@@ -1,5 +1,13 @@
 """Core workload, placement, and cross-configuration APIs."""
 
+from .collectives import (
+    CollectiveTraffic,
+    p2p,
+    ring_allgather,
+    ring_allreduce,
+    ring_reducescatter,
+    uniform_pairwise_alltoall,
+)
 from .kv_cache import (
     KVLayout,
     build_kv_layout,
@@ -35,6 +43,7 @@ from .validate import ValidatedConfiguration, validate_configuration
 from .workload import WorkloadSeries, build_workload_series
 
 __all__ = [
+    "CollectiveTraffic",
     "KVLayout",
     "KVByteBreakdown",
     "KVCapacity",
@@ -61,7 +70,12 @@ __all__ = [
     "mla_absorbed_bytes_per_token",
     "mla_naive_bytes_per_token",
     "pipeline_layer_allocation",
+    "p2p",
     "rank_coord",
+    "ring_allgather",
+    "ring_allreduce",
+    "ring_reducescatter",
     "standard_bytes_per_token",
+    "uniform_pairwise_alltoall",
     "validate_configuration",
 ]
