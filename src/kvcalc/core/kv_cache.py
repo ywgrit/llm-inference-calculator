@@ -119,6 +119,7 @@ class KVLayout:
             self.stored_cluster_elements_per_layer * element_bytes,
             "stored_cluster_elements_per_layer * intermediates.element_bytes",
         )
+        _validate_family_tp_semantics(self, frozen_intermediates)
 
     @property
     def family(self) -> CacheFamily:
@@ -506,3 +507,103 @@ def _nonempty_text_sequence(value: object, field_name: str) -> tuple[str, ...]:
 def _require_equal(field_name: str, actual: int, expected: int, expression: str) -> None:
     if actual != expected:
         raise ConfigError(f"{field_name} must equal {expression} ({expected}).")
+
+
+def _validate_family_tp_semantics(layout: KVLayout, intermediates: FrozenMapping) -> None:
+    if layout.cache_family == "mla_absorbed" and layout.tp_behavior != "replicated":
+        raise ConfigError("tp_behavior must be 'replicated' for cache_family 'mla_absorbed'.")
+    if layout.cache_family == "mla_naive" and layout.tp_behavior != "sharded":
+        raise ConfigError("tp_behavior must be 'sharded' for cache_family 'mla_naive'.")
+    if layout.cache_family in ("mha", "gqa", "mqa") and layout.tp_behavior == "replicated":
+        raise ConfigError(
+            "tp_behavior must be 'sharded' or 'replicate_to_divisible' for standard cache families."
+        )
+
+    if layout.tp_behavior == "sharded":
+        _require_equal(
+            "stored_cluster_elements_per_layer",
+            layout.stored_cluster_elements_per_layer,
+            layout.elements_per_token_per_layer,
+            "elements_per_token_per_layer for sharded TP",
+        )
+    elif layout.tp_behavior == "replicated":
+        _require_equal(
+            "local_elements_per_token_per_layer",
+            layout.local_elements_per_token_per_layer,
+            layout.elements_per_token_per_layer,
+            "elements_per_token_per_layer for replicated TP",
+        )
+    else:
+        _validate_replicate_to_divisible(layout, intermediates)
+
+
+def _validate_replicate_to_divisible(
+    layout: KVLayout,
+    intermediates: FrozenMapping,
+) -> None:
+    if layout.stored_cluster_elements_per_layer < layout.elements_per_token_per_layer:
+        raise ConfigError(
+            "stored_cluster_elements_per_layer must be at least "
+            "elements_per_token_per_layer for replicate_to_divisible TP."
+        )
+
+    kv_heads = _intermediate_int(intermediates, "kv_heads")
+    head_dim = _intermediate_int(intermediates, "head_dim")
+    local_heads = _intermediate_int(intermediates, "local_kv_heads")
+    cluster_heads = _intermediate_int(intermediates, "stored_cluster_kv_heads")
+    replicated_heads = _intermediate_int(
+        intermediates,
+        "replicated_kv_heads",
+        allow_zero=True,
+    )
+
+    _require_equal(
+        "intermediates.local_kv_heads",
+        layout.local_elements_per_token_per_layer,
+        2 * local_heads * head_dim,
+        "the local KV element layout",
+    )
+    _require_equal(
+        "intermediates.stored_cluster_kv_heads",
+        cluster_heads,
+        local_heads * layout.tp_degree,
+        "intermediates.local_kv_heads * tp_degree",
+    )
+    _require_equal(
+        "intermediates.replicated_kv_heads",
+        replicated_heads,
+        cluster_heads - kv_heads,
+        "intermediates.stored_cluster_kv_heads - intermediates.kv_heads",
+    )
+    _require_equal(
+        "intermediates.kv_heads",
+        layout.elements_per_token_per_layer,
+        2 * kv_heads * head_dim,
+        "the logical KV element layout",
+    )
+    _require_equal(
+        "intermediates.stored_cluster_kv_heads",
+        layout.stored_cluster_elements_per_layer,
+        2 * cluster_heads * head_dim,
+        "the stored cluster KV element layout",
+    )
+    _require_equal(
+        "intermediates.replicated_kv_heads",
+        layout.stored_cluster_elements_per_layer - layout.elements_per_token_per_layer,
+        2 * replicated_heads * head_dim,
+        "the replicated KV element difference",
+    )
+
+
+def _intermediate_int(
+    intermediates: FrozenMapping,
+    field_name: str,
+    *,
+    allow_zero: bool = False,
+) -> int:
+    value = intermediates.get(field_name)
+    minimum = 0 if allow_zero else 1
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        qualifier = "non-negative" if allow_zero else "positive"
+        raise ConfigError(f"intermediates.{field_name} must be a {qualifier} integer.")
+    return value

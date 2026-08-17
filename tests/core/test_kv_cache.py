@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
@@ -356,6 +356,94 @@ def test_direct_layout_requires_positive_integer_element_bytes_intermediate(inte
 def test_direct_layout_rejects_inconsistent_units_and_tp_cluster_shape(field_name, invalid):
     with pytest.raises(ConfigError, match=field_name):
         _direct_layout(**{field_name: invalid})
+
+
+def test_dataclass_replace_rejects_standard_family_with_replicated_behavior():
+    layout = build_kv_layout(_standard_model(), ParallelConfig(tp=2))
+
+    with pytest.raises(ConfigError, match="tp_behavior"):
+        replace(layout, tp_behavior="replicated")
+
+
+@pytest.mark.parametrize("invalid_behavior", ["sharded", "replicate_to_divisible"])
+def test_dataclass_replace_requires_absorbed_mla_to_be_replicated(invalid_behavior):
+    layout = build_kv_layout(_mla_model(cache_mode="absorbed"), ParallelConfig(tp=2))
+
+    with pytest.raises(ConfigError, match="tp_behavior"):
+        replace(layout, tp_behavior=invalid_behavior)
+
+
+@pytest.mark.parametrize("invalid_behavior", ["replicated", "replicate_to_divisible"])
+def test_dataclass_replace_requires_naive_mla_to_be_sharded(invalid_behavior):
+    layout = build_kv_layout(_mla_model(cache_mode="naive"), ParallelConfig(tp=2))
+
+    with pytest.raises(ConfigError, match="tp_behavior"):
+        replace(layout, tp_behavior=invalid_behavior)
+
+
+def test_direct_sharded_layout_requires_cluster_storage_to_equal_logical_per_layer():
+    with pytest.raises(ConfigError, match="stored_cluster_elements_per_layer"):
+        _direct_layout(
+            elements_per_token_per_layer=8,
+            bytes_per_token_per_layer=16,
+        )
+
+
+def test_direct_replicated_absorbed_layout_requires_each_rank_to_store_the_logical_layer():
+    with pytest.raises(ConfigError, match="local_elements_per_token_per_layer"):
+        _direct_layout(cache_family="mla_absorbed", tp_behavior="replicated")
+
+
+def test_direct_replicate_to_divisible_layout_accepts_consistent_head_inflation():
+    layout = _direct_layout(
+        tp_behavior="replicate_to_divisible",
+        local_elements_per_token_per_layer=4,
+        local_bytes_per_token_per_layer=8,
+        stored_cluster_elements_per_layer=8,
+        stored_cluster_bytes_per_layer=16,
+        intermediates={
+            "element_bytes": 2,
+            "kv_heads": 2,
+            "head_dim": 1,
+            "local_kv_heads": 2,
+            "stored_cluster_kv_heads": 4,
+            "replicated_kv_heads": 2,
+        },
+    )
+
+    assert layout.stored_cluster_elements_per_layer - layout.elements_per_token_per_layer == 4
+
+
+def test_direct_replicate_to_divisible_layout_rejects_cluster_smaller_than_logical():
+    with pytest.raises(ConfigError, match="stored_cluster_elements_per_layer"):
+        _direct_layout(
+            tp_behavior="replicate_to_divisible",
+            elements_per_token_per_layer=8,
+            bytes_per_token_per_layer=16,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "invalid"),
+    [
+        ("replicated_kv_heads", 1),
+        ("stored_cluster_kv_heads", 7),
+        ("local_kv_heads", 3),
+    ],
+)
+def test_dataclass_replace_rejects_replicate_intermediates_that_contradict_layout(
+    field_name,
+    invalid,
+):
+    layout = build_kv_layout(
+        _standard_model(query_heads=30, kv_heads=6),
+        ParallelConfig(tp=3, kv_head_policy="replicate_to_divisible"),
+    )
+    intermediates = dict(layout.intermediates)
+    intermediates[field_name] = invalid
+
+    with pytest.raises(ConfigError, match=f"intermediates.{field_name}"):
+        replace(layout, intermediates=intermediates)
 
 
 @pytest.mark.parametrize("bad_model", [None, True, object()])
