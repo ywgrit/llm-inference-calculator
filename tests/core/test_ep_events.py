@@ -1,4 +1,4 @@
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from decimal import Decimal
 
 import pytest
@@ -85,10 +85,10 @@ def report_text(event):
 
 
 def test_ep_tp_payload_sharding_is_explicit_opt_in() -> None:
-    full = build_ep_events(
+    full_event = build_ep_events(
         _validated(parallel=ParallelConfig(tp=2, ep=2, kv_head_policy="strict"))
-    ).events[0].invocations[0]
-    sharded = build_ep_events(
+    ).events[0]
+    sharded_event = build_ep_events(
         _validated(
             parallel=ParallelConfig(
                 tp=2,
@@ -97,9 +97,17 @@ def test_ep_tp_payload_sharding_is_explicit_opt_in() -> None:
                 ep_payload_sharded_by_tp=True,
             )
         )
-    ).events[0].invocations[0]
+    ).events[0]
 
+    full = full_event.invocations[0]
+    sharded = sharded_event.invocations[0]
     assert full.element_count == 2 * sharded.element_count
+    assert full_event.payload_hidden == 16
+    assert sharded_event.payload_hidden == 8
+    assert full_event.ep_payload_mode == "full_hidden"
+    assert sharded_event.ep_payload_mode == "tp_sharded"
+    assert "full_hidden" in full_event.substitution
+    assert "tp_sharded" in sharded_event.substitution
     with pytest.raises(ConfigError, match="ep_payload_sharded_by_tp.*true or false"):
         ParallelConfig(ep_payload_sharded_by_tp=1)
     with pytest.raises(ConfigError, match="hidden_size.*divisible by tp"):
@@ -121,6 +129,19 @@ def test_ep_tp_payload_sharding_is_explicit_opt_in() -> None:
             ),
             TopologyConfig(4, 1, 1, 1),
         )
+
+
+def test_ep_event_shape_metadata_cannot_disagree_with_invocation_elements() -> None:
+    report = build_ep_events(_validated())
+    event = report.events[0]
+
+    with pytest.raises(ConfigError, match="element_count.*active_tokens.*top_k.*payload_hidden"):
+        replace(event, top_k=event.top_k + 1)
+    with pytest.raises(ConfigError, match="element_count.*active_tokens.*top_k.*payload_hidden"):
+        replace(event, payload_hidden=event.payload_hidden + 1)
+    contradictory = replace(event, ep_payload_mode="tp_sharded")
+    with pytest.raises(ConfigError, match="EP payload mode.*parallel"):
+        replace(report, events=(contradictory, *report.events[1:]))
 
 
 def test_ep_unequal_source_tokens_are_rejected_by_the_gateway() -> None:

@@ -4,7 +4,6 @@ from decimal import Decimal
 import pytest
 
 from kvcalc.core import (
-    PDTransferReport,
     build_parallel_events,
     build_pd_events,
     calculate_kv_report,
@@ -21,8 +20,16 @@ from kvcalc.domain.model import (
 )
 
 
-def _validated(*, payload_mode="effective", enabled=True, source=(0, 1), destination=(2, 3)):
-    parallel = ParallelConfig(tp=2, pp=2)
+def _validated(
+    *,
+    payload_mode="effective",
+    enabled=True,
+    source=(0, 1),
+    destination=(2, 3),
+    workload=None,
+    parallel=None,
+):
+    parallel = parallel or ParallelConfig(tp=2, pp=2)
     topology = TopologyConfig(
         nodes=4,
         gpus_per_node=2,
@@ -42,17 +49,17 @@ def _validated(*, payload_mode="effective", enabled=True, source=(0, 1), destina
             hidden_size=16,
             attention=StandardAttention(4, 4),
         ),
-        WorkloadConfig(batch=2, prompt=5, block_size=4),
+        workload or WorkloadConfig(batch=2, prompt=5, block_size=4),
         parallel,
         topology,
     )
 
 
 @pytest.mark.parametrize(
-    "mode,byte_field",
-    [("effective", "total_populated_bytes"), ("allocated", "allocated_bytes")],
+    "mode,expected_payload",
+    [("effective", 640), ("allocated", 1024)],
 )
-def test_pd_maps_each_coordinate_one_to_one_and_selects_payload(mode, byte_field) -> None:
+def test_pd_maps_each_coordinate_one_to_one_and_selects_payload(mode, expected_payload) -> None:
     validated = _validated(payload_mode=mode)
     kv_report = calculate_kv_report(validated)
     report = build_pd_events(validated, kv_report)
@@ -63,7 +70,7 @@ def test_pd_maps_each_coordinate_one_to_one_and_selects_payload(mode, byte_field
         assert event.coord == rank.coord
         assert event.source_coord == event.destination_coord == rank.coord
         assert event.payload_mode == mode
-        assert event.payload_bytes == getattr(rank.bytes, byte_field)
+        assert event.payload_bytes == expected_payload
         assert event.traffic.send_bytes_per_rank == event.payload_bytes
         assert (event.source_node, event.source_local_gpu) == (
             (0, 0) if event.linear_rank == 0 else
@@ -74,11 +81,60 @@ def test_pd_maps_each_coordinate_one_to_one_and_selects_payload(mode, byte_field
         assert event.destination_local_gpu == event.source_local_gpu
 
 
+@pytest.mark.parametrize("mode,expected", [("effective", 320), ("allocated", 512)])
+def test_pd_transfers_prompt_kv_once_not_final_observation_cache(mode, expected) -> None:
+    validated = _validated(
+        payload_mode=mode,
+        workload=WorkloadConfig(batch=1, prompt=5, generate=5, block_size=4),
+    )
+    kv_report = calculate_kv_report(validated)
+
+    assert kv_report.ranks[0].bytes.total_populated_bytes > kv_report.ranks[0].bytes.prompt_bytes
+    report = build_pd_events(validated, kv_report)
+    assert report.events[0].payload_bytes == expected
+    assert "prompt" in " ".join(report.assumptions).lower()
+
+
+def test_pd_report_retains_canonical_lattice_and_ordered_slot_mapping() -> None:
+    validated = _validated()
+    report = build_pd_events(validated, calculate_kv_report(validated))
+
+    assert report.parallel == validated.parallel
+    assert report.gpus_per_node == validated.topology.gpus_per_node
+    assert report.source_nodes == validated.topology.pd.source_nodes
+    assert report.destination_nodes == validated.topology.pd.destination_nodes
+    with pytest.raises(ConfigError, match="coordinates.*parallel lattice"):
+        replace(report, parallel=ParallelConfig(tp=4, pp=1))
+
+    first, second, *rest = report.events
+    swapped = (
+        replace(
+            first,
+            source_local_gpu=second.source_local_gpu,
+            destination_local_gpu=second.destination_local_gpu,
+        ),
+        replace(
+            second,
+            source_local_gpu=first.source_local_gpu,
+            destination_local_gpu=first.destination_local_gpu,
+        ),
+        *rest,
+    )
+    with pytest.raises(ConfigError, match="ordered node slots"):
+        replace(report, events=swapped)
+
+
 def test_pd_disabled_returns_validated_zero_report_without_kv_report() -> None:
     report = build_pd_events(_validated(enabled=False), None)
 
     assert report.events == ()
     assert report.total_payload_bytes == 0
+
+
+def test_pd_disabled_allows_overlapping_unused_node_lists() -> None:
+    validated = _validated(enabled=False, source=(0,), destination=(0,))
+
+    assert build_pd_events(validated, None).events == ()
 
 
 def test_pd_rejects_forged_kv_report_and_destination_lattice_or_layout() -> None:
@@ -154,53 +210,25 @@ def test_pd_public_types_reject_non_matching_endpoints_modes_and_coordinates() -
         destination_local_gpu=first.destination_local_gpu,
     )
     with pytest.raises(ConfigError, match="endpoints must be unique"):
-        PDTransferReport(
-            (first, duplicate_endpoint, *rest),
-            report.assumptions,
-            report.boundaries,
-        )
+        replace(report, events=(first, duplicate_endpoint, *rest))
 
     mixed_mode = replace(first, payload_mode="allocated")
     with pytest.raises(ConfigError, match="same payload_mode"):
-        PDTransferReport(
-            (mixed_mode, second, *rest),
-            report.assumptions,
-            report.boundaries,
+        replace(report, events=(mixed_mode, second, *rest))
+
+    with pytest.raises(ConfigError, match="canonical parallel lattice"):
+        replace(
+            report,
+            events=(replace(first, coord=second.coord), replace(second, coord=first.coord), *rest),
         )
 
-    with pytest.raises(ConfigError, match="canonical TP-fastest"):
-        PDTransferReport(
-            (replace(first, coord=second.coord), replace(second, coord=first.coord), *rest),
-            report.assumptions,
-            report.boundaries,
-        )
-
-    cross_side_overlap = tuple(
-        replace(event, source_node=2) if index >= 2 else event
-        for index, event in enumerate(report.events)
-    )
     with pytest.raises(ConfigError, match="node sets must not overlap"):
-        PDTransferReport(
-            cross_side_overlap,
-            report.assumptions,
-            report.boundaries,
-        )
+        replace(report, source_nodes=(0, 2))
 
-    replica_coordinates = (
-        first.coord,
-        second.coord,
-        replace(rest[0].coord, replica=1, pp=0),
-        replace(rest[1].coord, replica=1, pp=0),
-    )
-    with pytest.raises(ConfigError, match="replica=0"):
-        PDTransferReport(
-            tuple(
-                replace(event, coord=coord)
-                for event, coord in zip(report.events, replica_coordinates, strict=True)
-            ),
-            report.assumptions,
-            report.boundaries,
-        )
+    with pytest.raises(ConfigError, match="parallel.replicas=1"):
+        replace(report, parallel=replace(report.parallel, replicas=2))
+
+
 @pytest.mark.parametrize(
     "source,destination,match",
     [((0,), (2, 3), "source_nodes provides"), ((0, 1), (1, 2), "must not overlap")],
@@ -230,5 +258,45 @@ def test_compose_returns_all_immutable_reports_and_computes_pd_input_once(monkey
     assert bundle.ep.dimension == "ep"
     assert bundle.cp.dimension == "cp"
     assert bundle.pd.dimension == "pd"
+    assert bundle.parallel == validated.parallel
     assert len(bundle.pd.events) == validated.parallel.required_gpus
     assert calls == 1
+
+
+def test_bundle_rejects_pd_report_from_different_parallel_lattice() -> None:
+    validated = _validated()
+    bundle = build_parallel_events(validated)
+    other = _validated(parallel=ParallelConfig(tp=4, pp=1))
+    other_pd = build_pd_events(other, calculate_kv_report(other))
+
+    with pytest.raises(ConfigError, match="PD lattice.*bundle parallel"):
+        replace(bundle, pd=other_pd)
+
+    same_pp_other_tp = _validated(parallel=ParallelConfig(tp=1, pp=2))
+    same_pp_other_pd = build_pd_events(
+        same_pp_other_tp,
+        calculate_kv_report(same_pp_other_tp),
+    )
+    with pytest.raises(ConfigError, match="TP report.*bundle parallel"):
+        replace(
+            bundle,
+            pd=same_pp_other_pd,
+            parallel=same_pp_other_tp.parallel,
+        )
+
+    tp_one = _validated(
+        enabled=False,
+        parallel=ParallelConfig(tp=1, pp=2),
+    )
+    with pytest.raises(ConfigError, match="TP report parallel.*bundle parallel"):
+        replace(bundle, tp=build_parallel_events(tp_one).tp)
+
+    replica_two = _validated(
+        enabled=False,
+        parallel=ParallelConfig(tp=2, pp=2, replicas=2),
+    )
+    replica_two_tp = build_parallel_events(replica_two).tp
+    with pytest.raises(ConfigError, match="group_multiplicity.*parallel"):
+        replace(replica_two_tp, parallel=bundle.parallel)
+    with pytest.raises(ConfigError, match="TP report parallel.*bundle parallel"):
+        replace(bundle, tp=replica_two_tp)

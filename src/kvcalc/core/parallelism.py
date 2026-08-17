@@ -22,7 +22,7 @@ from .collectives import (
     uniform_pairwise_alltoall,
 )
 from .kv_cache import KVLayout, build_kv_layout
-from .paging import KVPlacementReport, calculate_kv_report
+from .paging import KVPlacementReport, allocate_pages, calculate_kv_report
 from .placement import RankCoord, iter_rank_coords, pipeline_layer_allocation
 from .validate import ValidatedConfiguration, validate_configuration
 
@@ -146,6 +146,8 @@ class ParallelCommunicationEvent:
     source_stage: int | None = None
     destination_stage: int | None = None
     top_k: int | None = None
+    payload_hidden: int | None = None
+    ep_payload_mode: Literal["full_hidden", "tp_sharded"] | None = None
     lane_coordinates: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
     formula: str = field(init=False)
     substitution: str = field(init=False)
@@ -211,6 +213,10 @@ class ParallelCommunicationEvent:
         )
         if self.top_k is not None:
             substitution += f", top_k={_format_exact_int(self.top_k)}"
+        if self.payload_hidden is not None:
+            substitution += f", payload_hidden={_format_exact_int(self.payload_hidden)}"
+        if self.ep_payload_mode is not None:
+            substitution += f", ep_payload_mode={self.ep_payload_mode}"
         assumptions = self._expected_assumptions()
         primitive_boundaries = tuple(
             dict.fromkeys(
@@ -247,29 +253,61 @@ class ParallelCommunicationEvent:
                     f"{self.dimension.upper()} events do not use PP lane_coordinates."
                 )
             if self.dimension == "tp":
-                if self.top_k is not None:
-                    raise ConfigError("TP events do not use top_k.")
+                if (
+                    self.top_k is not None
+                    or self.payload_hidden is not None
+                    or self.ep_payload_mode is not None
+                ):
+                    raise ConfigError(
+                        "TP events do not use top_k, payload_hidden, or ep_payload_mode."
+                    )
                 if self.boundary not in _TP_BOUNDARIES:
                     raise ConfigError("TP event boundary is not supported.")
                 if self.primitive not in _PRIMITIVE_BUILDERS:
                     raise ConfigError("TP event primitive is not supported.")
             elif self.dimension == "ep":
                 _require_int(self.top_k, "top_k", minimum=1)
+                _require_int(self.payload_hidden, "payload_hidden", minimum=1)
+                if self.ep_payload_mode not in ("full_hidden", "tp_sharded"):
+                    raise ConfigError(
+                        "EP events require ep_payload_mode 'full_hidden' or 'tp_sharded'."
+                    )
                 if self.boundary not in _EP_BOUNDARIES or self.primitive != "alltoall":
                     raise ConfigError(
                         "EP events require dispatch/combine uniform alltoall traffic."
                     )
+                if any(
+                    invocation.element_count
+                    != invocation.active_tokens * self.top_k * self.payload_hidden
+                    for invocation in self.invocations
+                ):
+                    raise ConfigError(
+                        "EP invocation element_count must equal "
+                        "active_tokens * top_k * payload_hidden."
+                    )
             else:
-                if self.top_k is not None:
-                    raise ConfigError("CP events do not use top_k.")
+                if (
+                    self.top_k is not None
+                    or self.payload_hidden is not None
+                    or self.ep_payload_mode is not None
+                ):
+                    raise ConfigError(
+                        "CP events do not use top_k, payload_hidden, or ep_payload_mode."
+                    )
                 if self.boundary != _CP_BOUNDARY or self.primitive != "allgather":
                     raise ConfigError("CP events require KV context exchange allgather traffic.")
             return
 
         if self.pipeline_stage is not None:
             raise ConfigError("PP events use source_stage and destination_stage, not pipeline_stage.")
-        if self.top_k is not None:
-            raise ConfigError("PP events do not use top_k.")
+        if (
+            self.top_k is not None
+            or self.payload_hidden is not None
+            or self.ep_payload_mode is not None
+        ):
+            raise ConfigError(
+                "PP events do not use top_k, payload_hidden, or ep_payload_mode."
+            )
         if self.source_stage is None or self.destination_stage is None:
             raise ConfigError("PP events require source_stage and destination_stage.")
         _require_int(self.source_stage, "source_stage", minimum=0)
@@ -304,10 +342,16 @@ class ParallelCommunicationEvent:
                 "Each TP lane transfers the full hidden activation after TP reduction.",
             )
         if self.dimension == "ep":
+            payload_assumption = (
+                "EP payload width is explicitly TP-sharded."
+                if self.ep_payload_mode == "tp_sharded"
+                else "EP payload width uses the full hidden dimension."
+            )
             return common + (
                 "Uniform routing is a model assumption, not measured router behavior.",
                 "An EP group varies ep and fixes (replica, pp, cp, tp).",
                 "Dispatch and combine use activation dtype payloads.",
+                payload_assumption,
             )
         return common + (
             "A CP group varies cp and fixes (replica, pp, ep, tp).",
@@ -357,6 +401,7 @@ class ParallelEventReport:
     assumptions: tuple[str, ...] | Sequence[str]
     boundaries: tuple[str, ...] | Sequence[str]
     pipeline_stage_count: int
+    parallel: ParallelConfig
     formula: str = field(init=False)
     substitution: str = field(init=False)
     result_class: ResultClass = field(init=False, default=ResultClass.EXACT)
@@ -364,6 +409,8 @@ class ParallelEventReport:
     def __post_init__(self) -> None:
         if self.dimension not in ("tp", "pp", "ep", "cp"):
             raise ConfigError("report dimension must be 'tp', 'pp', 'ep', or 'cp'.")
+        if not isinstance(self.parallel, ParallelConfig):
+            raise ConfigError("parallel must be a ParallelConfig.")
         _require_int(self.pipeline_stage_count, "pipeline_stage_count", minimum=1)
         if isinstance(self.events, (str, bytes)) or not isinstance(self.events, Sequence):
             raise ConfigError("events must be a sequence.")
@@ -389,6 +436,39 @@ class ParallelEventReport:
                     raise ConfigError(
                         "event PP boundary stages must be less than pipeline_stage_count."
                     )
+        if self.pipeline_stage_count != self.parallel.pp:
+            raise ConfigError("pipeline_stage_count must equal parallel.pp.")
+        expected_group_size = {
+            "tp": self.parallel.tp,
+            "pp": 2,
+            "ep": self.parallel.ep,
+            "cp": self.parallel.cp,
+        }[self.dimension]
+        expected_group_multiplicity = {
+            "tp": self.parallel.replicas * self.parallel.cp * self.parallel.ep,
+            "pp": (
+                self.parallel.replicas
+                * self.parallel.cp
+                * self.parallel.ep
+                * self.parallel.tp
+            ),
+            "ep": self.parallel.replicas * self.parallel.cp * self.parallel.tp,
+            "cp": self.parallel.replicas * self.parallel.ep * self.parallel.tp,
+        }[self.dimension]
+        if any(event.group_size != expected_group_size for event in events):
+            raise ConfigError("event group_size must match report parallel.")
+        if any(
+            event.group_multiplicity != expected_group_multiplicity for event in events
+        ):
+            raise ConfigError("event group_multiplicity must match report parallel.")
+        if self.dimension == "ep":
+            expected_payload_mode = (
+                "tp_sharded"
+                if self.parallel.ep_payload_sharded_by_tp
+                else "full_hidden"
+            )
+            if any(event.ep_payload_mode != expected_payload_mode for event in events):
+                raise ConfigError("EP payload mode must match report parallel configuration.")
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
         object.__setattr__(self, "boundaries", _text_tuple(self.boundaries, "boundaries"))
@@ -578,6 +658,10 @@ class PDTransferReport:
     events: tuple[PDTransferEvent, ...] | Sequence[PDTransferEvent]
     assumptions: tuple[str, ...] | Sequence[str]
     boundaries: tuple[str, ...] | Sequence[str]
+    parallel: ParallelConfig
+    gpus_per_node: int
+    source_nodes: tuple[int, ...] | Sequence[int]
+    destination_nodes: tuple[int, ...] | Sequence[int]
     formula: str = field(init=False)
     substitution: str = field(init=False)
     dimension: Literal["pd"] = field(init=False, default="pd")
@@ -589,12 +673,31 @@ class PDTransferReport:
         events = tuple(self.events)
         if not all(isinstance(event, PDTransferEvent) for event in events):
             raise ConfigError("events must contain PDTransferEvent values.")
+        if not isinstance(self.parallel, ParallelConfig):
+            raise ConfigError("parallel must be a ParallelConfig.")
+        _require_int(self.gpus_per_node, "gpus_per_node", minimum=1)
+        node_lists = {}
+        for field_name in ("source_nodes", "destination_nodes"):
+            values = getattr(self, field_name)
+            if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+                raise ConfigError(f"{field_name} must be a sequence.")
+            nodes = tuple(values)
+            for node in nodes:
+                _require_int(node, field_name, minimum=0)
+            if len(set(nodes)) != len(nodes):
+                raise ConfigError(f"{field_name} must not contain duplicate nodes.")
+            node_lists[field_name] = nodes
+            object.__setattr__(self, field_name, nodes)
         if tuple(event.linear_rank for event in events) != tuple(range(len(events))):
             raise ConfigError("PD events must be contiguous in linear-rank order.")
-        if any(event.coord.replica != 0 for event in events):
-            raise ConfigError("PD v1 event coordinates must all use replica=0.")
-        if tuple(event.coord for event in events) != _canonical_pd_coordinates(events):
-            raise ConfigError("PD event coordinates must follow canonical TP-fastest order.")
+        if events and self.parallel.replicas != 1:
+            raise ConfigError("PD v1 event coordinates require parallel.replicas=1.")
+        if tuple(event.coord for event in events) != (
+            iter_rank_coords(self.parallel) if events else ()
+        ):
+            raise ConfigError(
+                "PD event coordinates must exactly match the canonical parallel lattice."
+            )
         if len({event.payload_mode for event in events}) > 1:
             raise ConfigError("PD events in one report must use the same payload_mode.")
         source_endpoints = {
@@ -605,10 +708,30 @@ class PDTransferReport:
         }
         if len(source_endpoints) != len(events) or len(destination_endpoints) != len(events):
             raise ConfigError("PD source and destination endpoints must be unique.")
-        source_nodes = {event.source_node for event in events}
-        destination_nodes = {event.destination_node for event in events}
-        if source_nodes & destination_nodes:
+        source_node_set = set(node_lists["source_nodes"])
+        destination_node_set = set(node_lists["destination_nodes"])
+        if events and source_node_set & destination_node_set:
             raise ConfigError("PD source and destination node sets must not overlap.")
+        if events:
+            if (
+                len(node_lists["source_nodes"]) * self.gpus_per_node
+                < self.parallel.required_gpus
+                or len(node_lists["destination_nodes"]) * self.gpus_per_node
+                < self.parallel.required_gpus
+            ):
+                raise ConfigError("PD ordered node slots must cover the parallel lattice.")
+            for event in events:
+                node_slot, local_gpu = divmod(event.linear_rank, self.gpus_per_node)
+                if (
+                    event.source_node != node_lists["source_nodes"][node_slot]
+                    or event.destination_node
+                    != node_lists["destination_nodes"][node_slot]
+                    or event.source_local_gpu != local_gpu
+                    or event.destination_local_gpu != local_gpu
+                ):
+                    raise ConfigError(
+                        "PD event endpoints must match ordered node slots and local GPU indices."
+                    )
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
         object.__setattr__(self, "boundaries", _text_tuple(self.boundaries, "boundaries"))
@@ -629,26 +752,6 @@ class PDTransferReport:
         return sum(event.traffic.aggregate_injected_bytes for event in self.events)
 
 
-def _canonical_pd_coordinates(events: Sequence[PDTransferEvent]) -> tuple[RankCoord, ...]:
-    if not events:
-        return ()
-    replicas = max(event.coord.replica for event in events) + 1
-    pipeline = max(event.coord.pp for event in events) + 1
-    context = max(event.coord.cp for event in events) + 1
-    experts = max(event.coord.ep for event in events) + 1
-    tensors = max(event.coord.tp for event in events) + 1
-    if replicas * pipeline * context * experts * tensors != len(events):
-        return ()
-    return tuple(
-        RankCoord(replica=replica, pp=pp, cp=cp, ep=ep, tp=tp)
-        for replica in range(replicas)
-        for pp in range(pipeline)
-        for cp in range(context)
-        for ep in range(experts)
-        for tp in range(tensors)
-    )
-
-
 @dataclass(frozen=True, slots=True)
 class ParallelEventBundle:
     """All inference communication dimensions built from one canonical configuration."""
@@ -658,6 +761,7 @@ class ParallelEventBundle:
     ep: ParallelEventReport
     cp: ParallelEventReport
     pd: PDTransferReport
+    parallel: ParallelConfig
 
     def __post_init__(self) -> None:
         expected = (
@@ -673,9 +777,27 @@ class ParallelEventBundle:
             raise ConfigError("bundle TP/PP/EP/CP reports must match their dimensions.")
         if not isinstance(self.pd, PDTransferReport):
             raise ConfigError("bundle pd must be a PDTransferReport.")
+        if not isinstance(self.parallel, ParallelConfig):
+            raise ConfigError("bundle parallel must be a ParallelConfig.")
+        if self.pd.parallel != self.parallel:
+            raise ConfigError("PD lattice must match bundle parallel.")
         stage_counts = {report.pipeline_stage_count for _dimension, report in expected}
-        if len(stage_counts) != 1:
+        if stage_counts != {self.parallel.pp}:
             raise ConfigError("bundle reports must use one matching pipeline_stage_count.")
+        for dimension, report in expected:
+            if report.parallel != self.parallel:
+                raise ConfigError(
+                    f"{dimension.upper()} report parallel must match bundle parallel."
+                )
+        for dimension, report, degree in (
+            ("TP", self.tp, self.parallel.tp),
+            ("EP", self.ep, self.parallel.ep),
+            ("CP", self.cp, self.parallel.cp),
+        ):
+            if any(event.group_size != degree for event in report.events):
+                raise ConfigError(
+                    f"{dimension} report group sizes must match bundle parallel."
+                )
 
 
 def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
@@ -693,7 +815,12 @@ def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     )
     if parallel.tp == 1:
         return ParallelEventReport(
-            "tp", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+            "tp",
+            (),
+            assumptions,
+            boundaries,
+            pipeline_stage_count=parallel.pp,
+            parallel=parallel,
         )
     return _build_tp_report(
         stage_layers=validated.pipeline_layers,
@@ -710,6 +837,7 @@ def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         group_multiplicity=parallel.replicas * parallel.cp * parallel.ep,
         assumptions=assumptions,
         boundaries=boundaries,
+        parallel=parallel,
     )
 
 
@@ -729,7 +857,12 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     )
     if parallel.pp == 1:
         return ParallelEventReport(
-            "pp", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+            "pp",
+            (),
+            assumptions,
+            boundaries,
+            pipeline_stage_count=parallel.pp,
+            parallel=parallel,
         )
 
     events = []
@@ -778,6 +911,7 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         assumptions,
         boundaries,
         pipeline_stage_count=parallel.pp,
+        parallel=parallel,
     )
 
 
@@ -798,7 +932,12 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     )
     if parallel.ep == 1:
         return ParallelEventReport(
-            "ep", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+            "ep",
+            (),
+            assumptions,
+            boundaries,
+            pipeline_stage_count=parallel.pp,
+            parallel=parallel,
         )
     moe = validated.model.moe
     if moe is None:
@@ -854,6 +993,12 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
                         invocations=invocations,
                         pipeline_stage=stage,
                         top_k=moe.top_k,
+                        payload_hidden=payload_hidden,
+                        ep_payload_mode=(
+                            "tp_sharded"
+                            if parallel.ep_payload_sharded_by_tp
+                            else "full_hidden"
+                        ),
                     )
                 )
     return ParallelEventReport(
@@ -862,6 +1007,7 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         assumptions,
         boundaries,
         pipeline_stage_count=parallel.pp,
+        parallel=parallel,
     )
 
 
@@ -888,7 +1034,12 @@ def build_cp_events(
         raise ConfigError("layout must match the model and parallel config in validated.")
     if parallel.cp == 1:
         return ParallelEventReport(
-            "cp", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+            "cp",
+            (),
+            assumptions,
+            boundaries,
+            pipeline_stage_count=parallel.pp,
+            parallel=parallel,
         )
 
     events = []
@@ -932,6 +1083,7 @@ def build_cp_events(
         assumptions,
         boundaries,
         pipeline_stage_count=parallel.pp,
+        parallel=parallel,
     )
 
 
@@ -947,7 +1099,8 @@ def build_pd_events(
     validated = _canonical_validated(validated)
     assumptions = (
         "PD v1 maps source and destination canonical rank coordinates one-to-one.",
-        "The configured payload mode selects effective populated bytes or allocated bytes.",
+        "PD transfers prompt KV once; effective uses prompt bytes and allocated applies "
+        "per-request prompt page rounding.",
     )
     boundaries = (
         "Endpoint node and local-GPU evidence is retained without classifying link scope.",
@@ -955,7 +1108,15 @@ def build_pd_events(
     )
     pd = validated.topology.pd
     if pd is None or not pd.enabled:
-        return PDTransferReport((), assumptions, boundaries)
+        return PDTransferReport(
+            events=(),
+            assumptions=assumptions,
+            boundaries=boundaries,
+            parallel=validated.parallel,
+            gpus_per_node=validated.topology.gpus_per_node,
+            source_nodes=() if pd is None else pd.source_nodes,
+            destination_nodes=() if pd is None else pd.destination_nodes,
+        )
     expected_source_layout = build_kv_layout(validated.model, validated.parallel)
     if kv_report is None:
         kv_report = calculate_kv_report(validated, expected_source_layout)
@@ -1011,9 +1172,13 @@ def build_pd_events(
     for rank in kv_report.ranks:
         node_slot, local_gpu = divmod(rank.linear_rank, gpus_per_node)
         payload_bytes = (
-            rank.bytes.total_populated_bytes
+            rank.bytes.prompt_bytes
             if pd.payload_mode == "effective"
-            else rank.bytes.allocated_bytes
+            else (
+                allocate_pages(rank.local_prompt_lengths, rank.block_size).allocated_tokens
+                * rank.local_layer_count
+                * rank.local_bytes_per_token_per_layer
+            )
         )
         events.append(
             PDTransferEvent(
@@ -1029,7 +1194,15 @@ def build_pd_events(
                 traffic=p2p(payload_bytes, 1),
             )
         )
-    return PDTransferReport(tuple(events), assumptions, boundaries)
+    return PDTransferReport(
+        events=tuple(events),
+        assumptions=assumptions,
+        boundaries=boundaries,
+        parallel=validated.parallel,
+        gpus_per_node=gpus_per_node,
+        source_nodes=pd.source_nodes,
+        destination_nodes=pd.destination_nodes,
+    )
 
 
 def build_parallel_events(
@@ -1045,6 +1218,7 @@ def build_parallel_events(
         ep=build_ep_events(validated),
         cp=build_cp_events(validated),
         pd=build_pd_events(validated, kv_report),
+        parallel=validated.parallel,
     )
 
 
@@ -1079,8 +1253,16 @@ def tp_events_for_uniform_decode(
         "This convenience report contains decode activation collectives only.",
         "Does not infer prefill traffic, framework fusion, overlap, topology, or contention.",
     )
+    example_parallel = ParallelConfig(tp=tp, tp_profile=profile)
     if tp == 1 or steps == 0:
-        return ParallelEventReport("tp", (), assumptions, boundaries, pipeline_stage_count=1)
+        return ParallelEventReport(
+            "tp",
+            (),
+            assumptions,
+            boundaries,
+            pipeline_stage_count=1,
+            parallel=example_parallel,
+        )
     workload_invocations = tuple(
         Invocation(
             id=f"uniform.decode.{index}",
@@ -1104,6 +1286,7 @@ def tp_events_for_uniform_decode(
         group_multiplicity=1,
         assumptions=assumptions,
         boundaries=boundaries,
+        parallel=example_parallel,
     )
 
 
@@ -1120,6 +1303,7 @@ def _build_tp_report(
     group_multiplicity: int,
     assumptions: tuple[str, ...],
     boundaries: tuple[str, ...],
+    parallel: ParallelConfig,
 ) -> ParallelEventReport:
     primitives = (
         ("allreduce",)
@@ -1168,6 +1352,7 @@ def _build_tp_report(
         assumptions,
         boundaries,
         pipeline_stage_count=len(stage_layers),
+        parallel=parallel,
     )
 
 
