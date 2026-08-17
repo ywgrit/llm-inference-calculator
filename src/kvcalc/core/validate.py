@@ -48,9 +48,16 @@ def validate_configuration(
     """Validate all cross-object invariants and return canonical derived context."""
 
     expected_series = build_workload_series(workload)
-    workload_series = series if series is not None else expected_series
-    if not isinstance(workload_series, WorkloadSeries):
+    if series is not None and not isinstance(series, WorkloadSeries):
         raise ConfigError("series must be a WorkloadSeries when provided.")
+    workload_series = expected_series if series is None else WorkloadSeries(
+        prompt_lengths=series.prompt_lengths,
+        generation_lengths=series.generation_lengths,
+        populated_lengths=series.populated_lengths,
+        reservation_lengths=series.reservation_lengths,
+        prefill=series.prefill,
+        decode=series.decode,
+    )
     request_fields = (
         "prompt_lengths",
         "generation_lengths",

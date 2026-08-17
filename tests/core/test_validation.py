@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -174,6 +175,41 @@ def test_supplied_series_request_lengths_must_match_the_workload():
 
     with pytest.raises(ConfigError, match="series.*workload.*request lengths"):
         validate(workload=workload, series=series)
+
+
+def test_gateway_revalidates_supplied_series_invocations():
+    workload = WorkloadConfig(batch=2, prompt=8, generate=2)
+    series = build_workload_series(workload)
+    forged_decode = replace(series.decode[0], phase="prefill")
+    object.__setattr__(series, "decode", (forged_decode,))
+
+    with pytest.raises(ConfigError, match="decode.*phase"):
+        validate(workload=workload, series=series)
+
+
+def test_gateway_rejects_removed_decode_invocations_before_cp_validation():
+    workload = WorkloadConfig(batch=2, prompt=8, generate=3)
+    series = build_workload_series(workload)
+    object.__setattr__(series, "decode", ())
+
+    with pytest.raises(ConfigError, match="decode.*populated_lengths"):
+        validate(workload=workload, parallel=ParallelConfig(cp=2), series=series)
+
+
+def test_gateway_rejects_forged_decode_owners_before_ep_validation():
+    workload = WorkloadConfig(batch=4, prompt=8, generation_lengths=(3, 3, 1, 1))
+    series = build_workload_series(workload)
+    forged_decode = tuple(
+        replace(
+            invocation,
+            inputs={"active_request_indices": (0, 2)},
+        )
+        for invocation in series.decode
+    )
+    object.__setattr__(series, "decode", forged_decode)
+
+    with pytest.raises(ConfigError, match="decode ownership.*populated_lengths"):
+        validate(model=moe_model(), workload=workload, parallel=ParallelConfig(ep=2), series=series)
 
 
 def test_pd_requires_one_replica_nonempty_disjoint_in_range_node_lists():

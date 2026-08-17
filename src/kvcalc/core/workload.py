@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
 
 from kvcalc.domain.model import ConfigError, WorkloadConfig
 from kvcalc.domain.results import Invocation
@@ -46,6 +46,87 @@ class WorkloadSeries:
             if not all(isinstance(value, Invocation) for value in normalized):
                 raise ConfigError(f"{field_name} must contain only Invocation values.")
             object.__setattr__(self, field_name, normalized)
+        self._validate_invocations()
+
+    def _validate_invocations(self) -> None:
+        request_count = len(self.prompt_lengths)
+        prefill_owners = []
+        for expected_index, invocation in enumerate(self.prefill):
+            _validate_invocation_metadata(
+                invocation,
+                phase="prefill",
+                expected_index=expected_index,
+                request_count=request_count,
+            )
+            owned = _invocation_request_indices(
+                invocation,
+                phase="prefill",
+                request_count=request_count,
+                required=True,
+            )
+            assert owned is not None
+            if invocation.active_requests != len(owned):
+                raise ConfigError("prefill active_requests must equal its ownership count.")
+            expected_tokens = sum(self.prompt_lengths[index] for index in owned)
+            if invocation.active_tokens != expected_tokens:
+                raise ConfigError("prefill active_tokens must equal the owned prompt token sum.")
+            prefill_owners.extend(owned)
+        if len(set(prefill_owners)) != len(prefill_owners):
+            raise ConfigError("prefill ownership must not contain duplicate request indices.")
+        if set(prefill_owners) != set(range(request_count)):
+            raise ConfigError("prefill ownership must cover every request exactly once.")
+
+        decode_owners = []
+        for expected_index, invocation in enumerate(self.decode):
+            _validate_invocation_metadata(
+                invocation,
+                phase="decode",
+                expected_index=expected_index,
+                request_count=request_count,
+            )
+            owned = _invocation_request_indices(
+                invocation,
+                phase="decode",
+                request_count=request_count,
+                required=False,
+            )
+            if owned is not None and invocation.active_requests != len(owned):
+                raise ConfigError("decode active_requests must equal its ownership count.")
+            if invocation.active_tokens != invocation.active_requests:
+                raise ConfigError("decode active_tokens must equal active_requests (one token per request).")
+            decode_owners.append(owned)
+
+        forwarded_lengths = tuple(
+            populated - prompt
+            for populated, prompt in zip(
+                self.populated_lengths,
+                self.prompt_lengths,
+                strict=True,
+            )
+        )
+        if not self.decode:
+            if any(forwarded > 0 for forwarded in forwarded_lengths):
+                raise ConfigError(
+                    "decode invocations must match populated_lengths when generated tokens are populated."
+                )
+            return
+        ownership_modes = tuple(owned is not None for owned in decode_owners)
+        if any(ownership_modes) and not all(ownership_modes):
+            raise ConfigError(
+                "decode invocations must consistently provide ownership or consistently use aggregate trace mode."
+            )
+        if all(ownership_modes):
+            expected_count = max(forwarded_lengths, default=0)
+            if len(self.decode) != expected_count:
+                raise ConfigError("decode ownership must match populated_lengths invocation timing.")
+            for index, owned in enumerate(decode_owners):
+                expected_owners = {
+                    request_index
+                    for request_index, forwarded in enumerate(forwarded_lengths)
+                    if forwarded > index
+                }
+                if set(owned or ()) != expected_owners:
+                    raise ConfigError("decode ownership must match populated_lengths request timing.")
 
 
 def _normalize_integer_sequence(
@@ -59,6 +140,54 @@ def _normalize_integer_sequence(
     for value in normalized:
         if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
             raise ConfigError(f"{field_name} values must be integers greater than or equal to {minimum}.")
+    return normalized
+
+
+def _validate_invocation_metadata(
+    invocation: Invocation,
+    *,
+    phase: str,
+    expected_index: int,
+    request_count: int,
+) -> None:
+    if invocation.phase != phase:
+        raise ConfigError(f"{phase} invocation phase must be '{phase}'.")
+    if isinstance(invocation.index, bool) or not isinstance(invocation.index, int):
+        raise ConfigError(f"{phase} invocation index must be a non-negative integer.")
+    if invocation.index != expected_index:
+        raise ConfigError(f"{phase} invocation index must be contiguous from 0; expected {expected_index}.")
+    for field_name in ("active_requests", "active_tokens"):
+        value = getattr(invocation, field_name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+            raise ConfigError(f"{phase} {field_name} must be present and positive.")
+    if invocation.active_requests > request_count:
+        raise ConfigError(f"{phase} active_requests cannot exceed the request count ({request_count}).")
+
+
+def _invocation_request_indices(
+    invocation: Invocation,
+    *,
+    phase: str,
+    request_count: int,
+    required: bool,
+) -> tuple[int, ...] | None:
+    if not isinstance(invocation.inputs, Mapping):
+        raise ConfigError(f"{phase} invocation inputs must be a mapping.")
+    if "active_request_indices" not in invocation.inputs:
+        if required:
+            raise ConfigError(f"{phase} invocation must provide active_request_indices ownership.")
+        return None
+    values = invocation.inputs["active_request_indices"]
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ConfigError(f"{phase} active_request_indices ownership must be a sequence.")
+    normalized = tuple(values)
+    for index in normalized:
+        if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < request_count:
+            raise ConfigError(
+                f"{phase} active_request_indices must be in [0, {request_count})."
+            )
+    if len(set(normalized)) != len(normalized):
+        raise ConfigError(f"{phase} ownership must not contain duplicate request indices.")
     return normalized
 
 
@@ -133,7 +262,7 @@ def _config_from_direct_arguments(
         prompt_lengths=prompt_lengths,
         generation_lengths=generation_lengths,
         active_batch_trace=active_batch_trace,
-        observation=observation or "returned_outputs",
+        observation=observation if observation is not None else "returned_outputs",
     )
 
 
