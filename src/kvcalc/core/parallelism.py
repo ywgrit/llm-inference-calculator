@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Mapping, Sequence
 
-from kvcalc.domain.model import ConfigError, ParallelConfig
+from kvcalc.domain.model import ConfigError, PDConfig, ParallelConfig, TopologyConfig
 from kvcalc.domain.results import Invocation, ResultClass
 
 from .collectives import (
@@ -469,6 +469,25 @@ class ParallelEventReport:
             )
             if any(event.ep_payload_mode != expected_payload_mode for event in events):
                 raise ConfigError("EP payload mode must match report parallel configuration.")
+        if self.dimension == "tp" and self.parallel.tp > 1:
+            expected_primitives = (
+                {"allreduce"}
+                if self.parallel.tp_profile == "allreduce"
+                else {"allgather", "reducescatter"}
+            )
+            primitive_signatures: dict[tuple[str, int, str], list[str]] = {}
+            for event in events:
+                assert event.pipeline_stage is not None
+                signature = (event.phase, event.pipeline_stage, event.boundary)
+                primitive_signatures.setdefault(signature, []).append(event.primitive)
+            if any(
+                set(primitives) != expected_primitives
+                or len(primitives) != len(expected_primitives)
+                for primitives in primitive_signatures.values()
+            ):
+                raise ConfigError(
+                    "parallel.tp_profile must match each TP primitive signature."
+                )
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
         object.__setattr__(self, "boundaries", _text_tuple(self.boundaries, "boundaries"))
@@ -573,6 +592,8 @@ class PDTransferEvent:
     destination_node: int
     destination_local_gpu: int
     payload_mode: Literal["effective", "allocated"]
+    effective_prompt_bytes: int
+    allocated_prompt_bytes: int
     payload_bytes: int
     traffic: CollectiveTraffic
     formula: str = field(init=False)
@@ -593,6 +614,8 @@ class PDTransferEvent:
             "source_local_gpu",
             "destination_node",
             "destination_local_gpu",
+            "effective_prompt_bytes",
+            "allocated_prompt_bytes",
             "payload_bytes",
         ):
             _require_int(getattr(self, field_name), field_name, minimum=0)
@@ -602,6 +625,17 @@ class PDTransferEvent:
             raise ConfigError("PD v1 source and destination local GPU indices must match.")
         if self.payload_mode not in ("effective", "allocated"):
             raise ConfigError("payload_mode must be 'effective' or 'allocated'.")
+        if self.allocated_prompt_bytes < self.effective_prompt_bytes:
+            raise ConfigError(
+                "allocated_prompt_bytes must not be smaller than effective_prompt_bytes."
+            )
+        expected_payload_bytes = (
+            self.effective_prompt_bytes
+            if self.payload_mode == "effective"
+            else self.allocated_prompt_bytes
+        )
+        if self.payload_bytes != expected_payload_bytes:
+            raise ConfigError("payload_bytes must select exact prompt bytes by payload_mode.")
         if not isinstance(self.traffic, CollectiveTraffic):
             raise ConfigError("traffic must be CollectiveTraffic.")
         if (
@@ -610,12 +644,20 @@ class PDTransferEvent:
             or self.traffic.element_bytes != 1
         ):
             raise ConfigError("PD traffic must be byte-granular p2p traffic for payload_bytes.")
-        object.__setattr__(self, "formula", "p2p_payload_bytes = selected source rank KV bytes")
+        object.__setattr__(
+            self,
+            "formula",
+            "payload_bytes = effective_prompt_bytes when mode=effective else "
+            "allocated_prompt_bytes; p2p bytes = payload_bytes",
+        )
         object.__setattr__(
             self,
             "substitution",
             f"linear_rank={_format_exact_int(self.linear_rank)}, "
-            f"payload_mode={self.payload_mode}, payload={_format_exact_bytes(self.payload_bytes)}",
+            f"payload_mode={self.payload_mode}, "
+            f"effective_prompt={_format_exact_bytes(self.effective_prompt_bytes)}, "
+            f"allocated_prompt={_format_exact_bytes(self.allocated_prompt_bytes)}, "
+            f"payload={_format_exact_bytes(self.payload_bytes)}",
         )
         object.__setattr__(
             self,
@@ -662,6 +704,7 @@ class PDTransferReport:
     gpus_per_node: int
     source_nodes: tuple[int, ...] | Sequence[int]
     destination_nodes: tuple[int, ...] | Sequence[int]
+    pd_config: PDConfig
     formula: str = field(init=False)
     substitution: str = field(init=False)
     dimension: Literal["pd"] = field(init=False, default="pd")
@@ -675,6 +718,8 @@ class PDTransferReport:
             raise ConfigError("events must contain PDTransferEvent values.")
         if not isinstance(self.parallel, ParallelConfig):
             raise ConfigError("parallel must be a ParallelConfig.")
+        if not isinstance(self.pd_config, PDConfig):
+            raise ConfigError("pd_config must be a PDConfig.")
         _require_int(self.gpus_per_node, "gpus_per_node", minimum=1)
         node_lists = {}
         for field_name in ("source_nodes", "destination_nodes"):
@@ -688,6 +733,10 @@ class PDTransferReport:
                 raise ConfigError(f"{field_name} must not contain duplicate nodes.")
             node_lists[field_name] = nodes
             object.__setattr__(self, field_name, nodes)
+        if node_lists["source_nodes"] != self.pd_config.source_nodes or (
+            node_lists["destination_nodes"] != self.pd_config.destination_nodes
+        ):
+            raise ConfigError("report ordered node lists must match PD config.")
         if tuple(event.linear_rank for event in events) != tuple(range(len(events))):
             raise ConfigError("PD events must be contiguous in linear-rank order.")
         if events and self.parallel.replicas != 1:
@@ -700,6 +749,10 @@ class PDTransferReport:
             )
         if len({event.payload_mode for event in events}) > 1:
             raise ConfigError("PD events in one report must use the same payload_mode.")
+        if bool(events) != self.pd_config.enabled:
+            raise ConfigError("PD config enabled state must match report events.")
+        if any(event.payload_mode != self.pd_config.payload_mode for event in events):
+            raise ConfigError("event payload_mode must match PD config.")
         source_endpoints = {
             (event.source_node, event.source_local_gpu) for event in events
         }
@@ -762,6 +815,7 @@ class ParallelEventBundle:
     cp: ParallelEventReport
     pd: PDTransferReport
     parallel: ParallelConfig
+    topology: TopologyConfig
 
     def __post_init__(self) -> None:
         expected = (
@@ -779,8 +833,24 @@ class ParallelEventBundle:
             raise ConfigError("bundle pd must be a PDTransferReport.")
         if not isinstance(self.parallel, ParallelConfig):
             raise ConfigError("bundle parallel must be a ParallelConfig.")
+        if not isinstance(self.topology, TopologyConfig):
+            raise ConfigError("bundle topology must be a TopologyConfig.")
+        if self.parallel.required_gpus > self.topology.available_gpus:
+            raise ConfigError(
+                "bundle parallel.required_gpus must not exceed topology.available_gpus."
+            )
         if self.pd.parallel != self.parallel:
             raise ConfigError("PD lattice must match bundle parallel.")
+        topology_pd = self.topology.pd if self.topology.pd is not None else PDConfig()
+        if self.pd.pd_config != topology_pd:
+            raise ConfigError("PD config must match bundle topology.")
+        if topology_pd.enabled and any(
+            node >= self.topology.nodes
+            for node in (*topology_pd.source_nodes, *topology_pd.destination_nodes)
+        ):
+            raise ConfigError("PD node ids must be less than topology.nodes.")
+        if self.pd.gpus_per_node != self.topology.gpus_per_node:
+            raise ConfigError("PD gpus_per_node must match bundle topology.")
         stage_counts = {report.pipeline_stage_count for _dimension, report in expected}
         if stage_counts != {self.parallel.pp}:
             raise ConfigError("bundle reports must use one matching pipeline_stage_count.")
@@ -1108,14 +1178,16 @@ def build_pd_events(
     )
     pd = validated.topology.pd
     if pd is None or not pd.enabled:
+        disabled_pd = pd if pd is not None else PDConfig()
         return PDTransferReport(
             events=(),
             assumptions=assumptions,
             boundaries=boundaries,
             parallel=validated.parallel,
             gpus_per_node=validated.topology.gpus_per_node,
-            source_nodes=() if pd is None else pd.source_nodes,
-            destination_nodes=() if pd is None else pd.destination_nodes,
+            source_nodes=disabled_pd.source_nodes,
+            destination_nodes=disabled_pd.destination_nodes,
+            pd_config=disabled_pd,
         )
     expected_source_layout = build_kv_layout(validated.model, validated.parallel)
     if kv_report is None:
@@ -1171,14 +1243,16 @@ def build_pd_events(
     events = []
     for rank in kv_report.ranks:
         node_slot, local_gpu = divmod(rank.linear_rank, gpus_per_node)
+        effective_prompt_bytes = rank.bytes.prompt_bytes
+        allocated_prompt_bytes = (
+            allocate_pages(rank.local_prompt_lengths, rank.block_size).allocated_tokens
+            * rank.local_layer_count
+            * rank.local_bytes_per_token_per_layer
+        )
         payload_bytes = (
-            rank.bytes.prompt_bytes
+            effective_prompt_bytes
             if pd.payload_mode == "effective"
-            else (
-                allocate_pages(rank.local_prompt_lengths, rank.block_size).allocated_tokens
-                * rank.local_layer_count
-                * rank.local_bytes_per_token_per_layer
-            )
+            else allocated_prompt_bytes
         )
         events.append(
             PDTransferEvent(
@@ -1190,6 +1264,8 @@ def build_pd_events(
                 destination_node=pd.destination_nodes[node_slot],
                 destination_local_gpu=local_gpu,
                 payload_mode=pd.payload_mode,
+                effective_prompt_bytes=effective_prompt_bytes,
+                allocated_prompt_bytes=allocated_prompt_bytes,
                 payload_bytes=payload_bytes,
                 traffic=p2p(payload_bytes, 1),
             )
@@ -1202,6 +1278,7 @@ def build_pd_events(
         gpus_per_node=gpus_per_node,
         source_nodes=pd.source_nodes,
         destination_nodes=pd.destination_nodes,
+        pd_config=pd,
     )
 
 
@@ -1219,6 +1296,7 @@ def build_parallel_events(
         cp=build_cp_events(validated),
         pd=build_pd_events(validated, kv_report),
         parallel=validated.parallel,
+        topology=validated.topology,
     )
 
 

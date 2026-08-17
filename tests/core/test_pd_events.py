@@ -91,7 +91,10 @@ def test_pd_transfers_prompt_kv_once_not_final_observation_cache(mode, expected)
 
     assert kv_report.ranks[0].bytes.total_populated_bytes > kv_report.ranks[0].bytes.prompt_bytes
     report = build_pd_events(validated, kv_report)
-    assert report.events[0].payload_bytes == expected
+    event = report.events[0]
+    assert event.effective_prompt_bytes == 320
+    assert event.allocated_prompt_bytes == 512
+    assert event.payload_bytes == expected
     assert "prompt" in " ".join(report.assumptions).lower()
 
 
@@ -100,6 +103,7 @@ def test_pd_report_retains_canonical_lattice_and_ordered_slot_mapping() -> None:
     report = build_pd_events(validated, calculate_kv_report(validated))
 
     assert report.parallel == validated.parallel
+    assert report.pd_config == validated.topology.pd
     assert report.gpus_per_node == validated.topology.gpus_per_node
     assert report.source_nodes == validated.topology.pd.source_nodes
     assert report.destination_nodes == validated.topology.pd.destination_nodes
@@ -212,9 +216,10 @@ def test_pd_public_types_reject_non_matching_endpoints_modes_and_coordinates() -
     with pytest.raises(ConfigError, match="endpoints must be unique"):
         replace(report, events=(first, duplicate_endpoint, *rest))
 
-    mixed_mode = replace(first, payload_mode="allocated")
-    with pytest.raises(ConfigError, match="same payload_mode"):
-        replace(report, events=(mixed_mode, second, *rest))
+    with pytest.raises(ConfigError, match="payload_bytes.*payload_mode"):
+        replace(first, payload_mode="allocated")
+    with pytest.raises(ConfigError, match="allocated_prompt_bytes.*effective_prompt_bytes"):
+        replace(first, allocated_prompt_bytes=first.effective_prompt_bytes - 1)
 
     with pytest.raises(ConfigError, match="canonical parallel lattice"):
         replace(
@@ -223,7 +228,11 @@ def test_pd_public_types_reject_non_matching_endpoints_modes_and_coordinates() -
         )
 
     with pytest.raises(ConfigError, match="node sets must not overlap"):
-        replace(report, source_nodes=(0, 2))
+        replace(
+            report,
+            source_nodes=(0, 2),
+            pd_config=replace(report.pd_config, source_nodes=(0, 2)),
+        )
 
     with pytest.raises(ConfigError, match="parallel.replicas=1"):
         replace(report, parallel=replace(report.parallel, replicas=2))
@@ -259,8 +268,57 @@ def test_compose_returns_all_immutable_reports_and_computes_pd_input_once(monkey
     assert bundle.cp.dimension == "cp"
     assert bundle.pd.dimension == "pd"
     assert bundle.parallel == validated.parallel
+    assert bundle.topology == validated.topology
     assert len(bundle.pd.events) == validated.parallel.required_gpus
     assert calls == 1
+
+
+def test_pd_mode_evidence_report_config_and_bundle_topology_cannot_diverge() -> None:
+    effective = _validated(payload_mode="effective")
+    allocated = _validated(payload_mode="allocated")
+    effective_bundle = build_parallel_events(effective)
+    allocated_report = build_pd_events(allocated, calculate_kv_report(allocated))
+
+    with pytest.raises(ConfigError, match="event payload_mode.*PD config"):
+        replace(effective_bundle.pd, events=allocated_report.events)
+    with pytest.raises(ConfigError, match="PD config.*bundle topology"):
+        replace(effective_bundle, pd=allocated_report)
+
+
+def test_bundle_rejects_insufficient_or_out_of_range_topology_evidence() -> None:
+    validated = _validated()
+    bundle = build_parallel_events(validated)
+
+    with pytest.raises(ConfigError, match="required_gpus.*available_gpus"):
+        replace(bundle, topology=replace(bundle.topology, nodes=1))
+
+    source_nodes = (10, 11)
+    destination_nodes = (12, 13)
+    forged_config = replace(
+        bundle.pd.pd_config,
+        source_nodes=source_nodes,
+        destination_nodes=destination_nodes,
+    )
+    forged_events = tuple(
+        replace(
+            event,
+            source_node=source_nodes[event.linear_rank // bundle.pd.gpus_per_node],
+            destination_node=destination_nodes[
+                event.linear_rank // bundle.pd.gpus_per_node
+            ],
+        )
+        for event in bundle.pd.events
+    )
+    forged_report = replace(
+        bundle.pd,
+        events=forged_events,
+        source_nodes=source_nodes,
+        destination_nodes=destination_nodes,
+        pd_config=forged_config,
+    )
+    forged_topology = replace(bundle.topology, pd=forged_config)
+    with pytest.raises(ConfigError, match="PD node ids.*topology.nodes"):
+        replace(bundle, pd=forged_report, topology=forged_topology)
 
 
 def test_bundle_rejects_pd_report_from_different_parallel_lattice() -> None:

@@ -145,6 +145,60 @@ def test_reduce_scatter_allgather_profile_emits_two_of_each_per_layer() -> None:
     assert sum(event.launch_count for event in report.events if event.primitive == "reducescatter") == 6
 
 
+def test_tp_report_profile_requires_exact_primitive_signature_per_family() -> None:
+    allreduce = build_tp_events(
+        _validated(
+            layers=2,
+            workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+            parallel=ParallelConfig(tp=2, tp_profile="allreduce"),
+        )
+    )
+    with pytest.raises(ConfigError, match="tp_profile.*primitive signature"):
+        replace(
+            allreduce,
+            parallel=replace(
+                allreduce.parallel,
+                tp_profile="reduce_scatter_allgather",
+            ),
+        )
+
+    split = build_tp_events(
+        _validated(
+            layers=2,
+            workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+            parallel=ParallelConfig(tp=2, tp_profile="reduce_scatter_allgather"),
+        )
+    )
+    with pytest.raises(ConfigError, match="tp_profile.*primitive signature"):
+        replace(split, events=split.events[1:])
+
+
+def test_whole_bundle_cannot_forge_tp_profile_with_matching_parallel_metadata() -> None:
+    from kvcalc.core import build_parallel_events, calculate_kv_report
+
+    validated = _validated(
+        layers=2,
+        workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+        parallel=ParallelConfig(tp=2, pp=2),
+    )
+    bundle = build_parallel_events(validated, calculate_kv_report(validated))
+    forged_parallel = replace(
+        bundle.parallel,
+        tp_profile="reduce_scatter_allgather",
+    )
+
+    with pytest.raises(ConfigError, match="tp_profile.*primitive signature"):
+        replace(
+            bundle,
+            tp=replace(bundle.tp, parallel=forged_parallel),
+            pp=replace(bundle.pp, parallel=forged_parallel),
+            ep=replace(bundle.ep, parallel=forged_parallel),
+            cp=replace(bundle.cp, parallel=forged_parallel),
+            pd=replace(bundle.pd, parallel=forged_parallel),
+            parallel=forged_parallel,
+        )
+
+
 def test_decode_forward_steps_remain_separate_invocations() -> None:
     validated = _validated(
         layers=1,
