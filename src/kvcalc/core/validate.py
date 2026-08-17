@@ -100,6 +100,8 @@ def _validate_expert_parallelism(
     series: WorkloadSeries,
     parallel: ParallelConfig,
 ) -> tuple[range, ...]:
+    if model.moe is not None and model.moe.dense_layers > model.num_layers:
+        raise ConfigError("moe.dense_layers must not exceed model.num_layers.")
     if parallel.ep == 1:
         return (range(0, len(series.prompt_lengths)),)
     if model.moe is None:
@@ -137,6 +139,10 @@ def _validate_expert_parallelism(
 
 
 def _validate_tensor_parallelism(model: ModelConfig, parallel: ParallelConfig) -> None:
+    if parallel.ep_payload_sharded_by_tp and model.hidden_size % parallel.tp:
+        raise ConfigError(
+            "hidden_size must be divisible by tp when ep_payload_sharded_by_tp is enabled."
+        )
     attention = model.attention
     if (
         isinstance(attention, StandardAttention)

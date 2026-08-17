@@ -1,4 +1,4 @@
-"""Exact TP and PP inference communication event generation.
+"""Inference communication event generation for orthogonal parallel dimensions.
 
 Events retain every workload invocation independently.  Event-family totals are
 computed from those immutable invocation rows, so a caller cannot supply totals
@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Mapping, Sequence
 
-from kvcalc.domain.model import ConfigError
+from kvcalc.domain.model import ConfigError, ParallelConfig
 from kvcalc.domain.results import Invocation, ResultClass
 
 from .collectives import (
@@ -19,7 +19,11 @@ from .collectives import (
     ring_allgather,
     ring_allreduce,
     ring_reducescatter,
+    uniform_pairwise_alltoall,
 )
+from .kv_cache import KVLayout, build_kv_layout
+from .paging import KVPlacementReport, calculate_kv_report
+from .placement import RankCoord, iter_rank_coords, pipeline_layer_allocation
 from .validate import ValidatedConfiguration, validate_configuration
 
 
@@ -27,6 +31,8 @@ ParallelDimension = Literal["tp", "pp", "ep", "cp", "pd"]
 ParallelPhase = Literal["prefill", "decode"]
 
 _TP_BOUNDARIES = ("attention_output", "mlp_output")
+_EP_BOUNDARIES = ("dispatch", "combine")
+_CP_BOUNDARY = "kv_context_exchange"
 _PP_LANE_COORDINATES = ("replica", "cp", "ep", "tp")
 _PRIMITIVE_BUILDERS = {
     "allreduce": ring_allreduce,
@@ -139,6 +145,7 @@ class ParallelCommunicationEvent:
     pipeline_stage: int | None = None
     source_stage: int | None = None
     destination_stage: int | None = None
+    top_k: int | None = None
     lane_coordinates: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
     formula: str = field(init=False)
     substitution: str = field(init=False)
@@ -149,8 +156,8 @@ class ParallelCommunicationEvent:
     def __post_init__(self) -> None:
         _require_text(self.id, "event id")
         _require_text(self.name, "event name")
-        if self.dimension not in ("tp", "pp"):
-            raise ConfigError("TP/PP event dimension must be 'tp' or 'pp'.")
+        if self.dimension not in ("tp", "pp", "ep", "cp"):
+            raise ConfigError("event dimension must be 'tp', 'pp', 'ep', or 'cp'.")
         if self.phase not in ("prefill", "decode"):
             raise ConfigError("event phase must be 'prefill' or 'decode'.")
         _require_text(self.boundary, "boundary")
@@ -202,6 +209,8 @@ class ParallelCommunicationEvent:
             f"group_multiplicity={_format_exact_int(self.group_multiplicity)}, "
             f"cluster_aggregate={_format_exact_bytes(self.cluster_aggregate_injected_bytes)}"
         )
+        if self.top_k is not None:
+            substitution += f", top_k={_format_exact_int(self.top_k)}"
         assumptions = self._expected_assumptions()
         primitive_boundaries = tuple(
             dict.fromkeys(
@@ -218,24 +227,49 @@ class ParallelCommunicationEvent:
         object.__setattr__(self, "substitution", substitution)
         object.__setattr__(self, "assumptions", assumptions)
         object.__setattr__(self, "boundaries", primitive_boundaries + event_boundaries)
+        object.__setattr__(
+            self,
+            "result_class",
+            ResultClass.ESTIMATE if self.dimension == "ep" else ResultClass.EXACT,
+        )
 
     def _validate_dimension_metadata(self) -> None:
-        if self.dimension == "tp":
+        if self.dimension in ("tp", "ep", "cp"):
             if self.pipeline_stage is None:
-                raise ConfigError("TP events require pipeline_stage.")
+                raise ConfigError(f"{self.dimension.upper()} events require pipeline_stage.")
             _require_int(self.pipeline_stage, "pipeline_stage", minimum=0)
             if self.source_stage is not None or self.destination_stage is not None:
-                raise ConfigError("TP events do not use source_stage or destination_stage.")
+                raise ConfigError(
+                    f"{self.dimension.upper()} events do not use source_stage or destination_stage."
+                )
             if self.lane_coordinates:
-                raise ConfigError("TP events do not use PP lane_coordinates.")
-            if self.boundary not in _TP_BOUNDARIES:
-                raise ConfigError("TP event boundary is not supported.")
-            if self.primitive not in _PRIMITIVE_BUILDERS:
-                raise ConfigError("TP event primitive is not supported.")
+                raise ConfigError(
+                    f"{self.dimension.upper()} events do not use PP lane_coordinates."
+                )
+            if self.dimension == "tp":
+                if self.top_k is not None:
+                    raise ConfigError("TP events do not use top_k.")
+                if self.boundary not in _TP_BOUNDARIES:
+                    raise ConfigError("TP event boundary is not supported.")
+                if self.primitive not in _PRIMITIVE_BUILDERS:
+                    raise ConfigError("TP event primitive is not supported.")
+            elif self.dimension == "ep":
+                _require_int(self.top_k, "top_k", minimum=1)
+                if self.boundary not in _EP_BOUNDARIES or self.primitive != "alltoall":
+                    raise ConfigError(
+                        "EP events require dispatch/combine uniform alltoall traffic."
+                    )
+            else:
+                if self.top_k is not None:
+                    raise ConfigError("CP events do not use top_k.")
+                if self.boundary != _CP_BOUNDARY or self.primitive != "allgather":
+                    raise ConfigError("CP events require KV context exchange allgather traffic.")
             return
 
         if self.pipeline_stage is not None:
             raise ConfigError("PP events use source_stage and destination_stage, not pipeline_stage.")
+        if self.top_k is not None:
+            raise ConfigError("PP events do not use top_k.")
         if self.source_stage is None or self.destination_stage is None:
             raise ConfigError("PP events require source_stage and destination_stage.")
         _require_int(self.source_stage, "source_stage", minimum=0)
@@ -264,9 +298,21 @@ class ParallelCommunicationEvent:
                 "The payload uses model activation dtype, not KV-cache dtype.",
                 "Frameworks may fuse, overlap, or select a different activation layout.",
             )
+        if self.dimension == "pp":
+            return common + (
+                "Adjacent stages connect matching (replica, cp, ep, tp) coordinates.",
+                "Each TP lane transfers the full hidden activation after TP reduction.",
+            )
+        if self.dimension == "ep":
+            return common + (
+                "Uniform routing is a model assumption, not measured router behavior.",
+                "An EP group varies ep and fixes (replica, pp, cp, tp).",
+                "Dispatch and combine use activation dtype payloads.",
+            )
         return common + (
-            "Adjacent stages connect matching (replica, cp, ep, tp) coordinates.",
-            "Each TP lane transfers the full hidden activation after TP reduction.",
+            "A CP group varies cp and fixes (replica, pp, ep, tp).",
+            "Ring AllGather models a final KV message assembled from equal local blocks.",
+            "KV payloads use model KV dtype and the canonical TP-local KV layout.",
         )
 
     @property
@@ -304,7 +350,7 @@ class ParallelCommunicationEvent:
 
 @dataclass(frozen=True, slots=True)
 class ParallelEventReport:
-    """Immutable exact aggregate of communication event families."""
+    """Immutable aggregate of exact or explicitly modeled communication families."""
 
     dimension: ParallelDimension
     events: tuple[ParallelCommunicationEvent, ...] | Sequence[ParallelCommunicationEvent]
@@ -316,8 +362,8 @@ class ParallelEventReport:
     result_class: ResultClass = field(init=False, default=ResultClass.EXACT)
 
     def __post_init__(self) -> None:
-        if self.dimension not in ("tp", "pp"):
-            raise ConfigError("TP/PP report dimension must be 'tp' or 'pp'.")
+        if self.dimension not in ("tp", "pp", "ep", "cp"):
+            raise ConfigError("report dimension must be 'tp', 'pp', 'ep', or 'cp'.")
         _require_int(self.pipeline_stage_count, "pipeline_stage_count", minimum=1)
         if isinstance(self.events, (str, bytes)) or not isinstance(self.events, Sequence):
             raise ConfigError("events must be a sequence.")
@@ -327,7 +373,7 @@ class ParallelEventReport:
         if any(event.dimension != self.dimension for event in events):
             raise ConfigError("every event dimension must match the report dimension.")
         for event in events:
-            if event.dimension == "tp":
+            if event.dimension != "pp":
                 assert event.pipeline_stage is not None
                 if event.pipeline_stage >= self.pipeline_stage_count:
                     raise ConfigError(
@@ -346,10 +392,15 @@ class ParallelEventReport:
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
         object.__setattr__(self, "boundaries", _text_tuple(self.boundaries, "boundaries"))
+        quality = (
+            "modeled estimate under stated routing assumptions"
+            if self.dimension == "ep" and events
+            else "exact"
+        )
         formula = (
             "pipeline_stage_bytes = sum(event per-rank bytes incident on that stage); "
-            "report send_bytes_per_rank and recv_bytes_per_rank are the exact worst-stage "
-            "values; cluster total = sum(event cluster total), where each event reconciles "
+            f"report values are a {quality} worst-stage aggregation; "
+            "cluster total = sum(event cluster total), where each event reconciles "
             "from immutable invocation traffic and includes group_multiplicity"
         )
         substitution = (
@@ -367,6 +418,13 @@ class ParallelEventReport:
         )
         object.__setattr__(self, "formula", formula)
         object.__setattr__(self, "substitution", substitution)
+        object.__setattr__(
+            self,
+            "result_class",
+            ResultClass.ESTIMATE
+            if self.dimension == "ep" and events
+            else ResultClass.EXACT,
+        )
 
     @property
     def launch_count(self) -> int:
@@ -378,13 +436,13 @@ class ParallelEventReport:
 
     @property
     def send_bytes_per_rank(self) -> int:
-        """Return the exact worst physical pipeline-stage rank send volume."""
+        """Return the worst-stage send volume under this report's result class."""
 
         return max(self.send_bytes_by_pipeline_stage, default=0)
 
     @property
     def recv_bytes_per_rank(self) -> int:
-        """Return the exact worst physical pipeline-stage rank receive volume."""
+        """Return the worst-stage receive volume under this report's result class."""
 
         return max(self.recv_bytes_by_pipeline_stage, default=0)
 
@@ -392,7 +450,7 @@ class ParallelEventReport:
     def send_bytes_by_pipeline_stage(self) -> tuple[int, ...]:
         totals = [0] * self.pipeline_stage_count
         for event in self.events:
-            stage = event.pipeline_stage if event.dimension == "tp" else event.source_stage
+            stage = event.pipeline_stage if event.dimension != "pp" else event.source_stage
             assert stage is not None
             totals[stage] += event.send_bytes_per_rank
         return tuple(totals)
@@ -401,7 +459,7 @@ class ParallelEventReport:
     def recv_bytes_by_pipeline_stage(self) -> tuple[int, ...]:
         totals = [0] * self.pipeline_stage_count
         for event in self.events:
-            stage = event.pipeline_stage if event.dimension == "tp" else event.destination_stage
+            stage = event.pipeline_stage if event.dimension != "pp" else event.destination_stage
             assert stage is not None
             totals[stage] += event.recv_bytes_per_rank
         return tuple(totals)
@@ -421,6 +479,203 @@ class ParallelEventReport:
     @property
     def cluster_aggregate_received_bytes(self) -> int:
         return sum(event.cluster_aggregate_received_bytes for event in self.events)
+
+
+@dataclass(frozen=True, slots=True)
+class PDTransferEvent:
+    """One exact point-to-point KV transfer between matching PD rank coordinates."""
+
+    id: str
+    linear_rank: int
+    coord: RankCoord
+    source_node: int
+    source_local_gpu: int
+    destination_node: int
+    destination_local_gpu: int
+    payload_mode: Literal["effective", "allocated"]
+    payload_bytes: int
+    traffic: CollectiveTraffic
+    formula: str = field(init=False)
+    substitution: str = field(init=False)
+    assumptions: tuple[str, ...] = field(init=False)
+    boundaries: tuple[str, ...] = field(init=False)
+    result_class: ResultClass = field(init=False, default=ResultClass.EXACT)
+
+    def __post_init__(self) -> None:
+        _require_text(self.id, "event id")
+        _require_int(self.linear_rank, "linear_rank", minimum=0)
+        if not isinstance(self.coord, RankCoord):
+            raise ConfigError("coord must be a RankCoord.")
+        for axis in ("replica", "pp", "cp", "ep", "tp"):
+            _require_int(getattr(self.coord, axis), f"coord.{axis}", minimum=0)
+        for field_name in (
+            "source_node",
+            "source_local_gpu",
+            "destination_node",
+            "destination_local_gpu",
+            "payload_bytes",
+        ):
+            _require_int(getattr(self, field_name), field_name, minimum=0)
+        if self.source_node == self.destination_node:
+            raise ConfigError("PD source and destination endpoints must use different nodes.")
+        if self.source_local_gpu != self.destination_local_gpu:
+            raise ConfigError("PD v1 source and destination local GPU indices must match.")
+        if self.payload_mode not in ("effective", "allocated"):
+            raise ConfigError("payload_mode must be 'effective' or 'allocated'.")
+        if not isinstance(self.traffic, CollectiveTraffic):
+            raise ConfigError("traffic must be CollectiveTraffic.")
+        if (
+            self.traffic.primitive != "p2p"
+            or self.traffic.input_elements != self.payload_bytes
+            or self.traffic.element_bytes != 1
+        ):
+            raise ConfigError("PD traffic must be byte-granular p2p traffic for payload_bytes.")
+        object.__setattr__(self, "formula", "p2p_payload_bytes = selected source rank KV bytes")
+        object.__setattr__(
+            self,
+            "substitution",
+            f"linear_rank={_format_exact_int(self.linear_rank)}, "
+            f"payload_mode={self.payload_mode}, payload={_format_exact_bytes(self.payload_bytes)}",
+        )
+        object.__setattr__(
+            self,
+            "assumptions",
+            (
+                "Source and destination use the same canonical TP-fastest rank coordinate.",
+                "PD v1 transfers one selected KV payload per rank without resharding.",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "boundaries",
+            self.traffic.boundaries
+            + (
+                "Endpoint evidence is retained; node scope and timing are classified later.",
+            ),
+        )
+
+    @property
+    def send_bytes(self) -> int:
+        return self.traffic.send_bytes_per_rank
+
+    @property
+    def recv_bytes(self) -> int:
+        return self.traffic.recv_bytes_per_rank
+
+    @property
+    def source_coord(self) -> RankCoord:
+        return self.coord
+
+    @property
+    def destination_coord(self) -> RankCoord:
+        return self.coord
+
+
+@dataclass(frozen=True, slots=True)
+class PDTransferReport:
+    """Immutable aggregate of one-to-one PD KV transfer rows."""
+
+    events: tuple[PDTransferEvent, ...] | Sequence[PDTransferEvent]
+    assumptions: tuple[str, ...] | Sequence[str]
+    boundaries: tuple[str, ...] | Sequence[str]
+    formula: str = field(init=False)
+    substitution: str = field(init=False)
+    dimension: Literal["pd"] = field(init=False, default="pd")
+    result_class: ResultClass = field(init=False, default=ResultClass.EXACT)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.events, (str, bytes)) or not isinstance(self.events, Sequence):
+            raise ConfigError("events must be a sequence.")
+        events = tuple(self.events)
+        if not all(isinstance(event, PDTransferEvent) for event in events):
+            raise ConfigError("events must contain PDTransferEvent values.")
+        if tuple(event.linear_rank for event in events) != tuple(range(len(events))):
+            raise ConfigError("PD events must be contiguous in linear-rank order.")
+        if any(event.coord.replica != 0 for event in events):
+            raise ConfigError("PD v1 event coordinates must all use replica=0.")
+        if tuple(event.coord for event in events) != _canonical_pd_coordinates(events):
+            raise ConfigError("PD event coordinates must follow canonical TP-fastest order.")
+        if len({event.payload_mode for event in events}) > 1:
+            raise ConfigError("PD events in one report must use the same payload_mode.")
+        source_endpoints = {
+            (event.source_node, event.source_local_gpu) for event in events
+        }
+        destination_endpoints = {
+            (event.destination_node, event.destination_local_gpu) for event in events
+        }
+        if len(source_endpoints) != len(events) or len(destination_endpoints) != len(events):
+            raise ConfigError("PD source and destination endpoints must be unique.")
+        source_nodes = {event.source_node for event in events}
+        destination_nodes = {event.destination_node for event in events}
+        if source_nodes & destination_nodes:
+            raise ConfigError("PD source and destination node sets must not overlap.")
+        object.__setattr__(self, "events", events)
+        object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
+        object.__setattr__(self, "boundaries", _text_tuple(self.boundaries, "boundaries"))
+        object.__setattr__(self, "formula", "total_payload_bytes = sum(event.payload_bytes)")
+        object.__setattr__(
+            self,
+            "substitution",
+            f"transfers={_format_exact_int(len(events))}, "
+            f"total_payload={_format_exact_bytes(self.total_payload_bytes)}",
+        )
+
+    @property
+    def total_payload_bytes(self) -> int:
+        return sum(event.payload_bytes for event in self.events)
+
+    @property
+    def cluster_aggregate_injected_bytes(self) -> int:
+        return sum(event.traffic.aggregate_injected_bytes for event in self.events)
+
+
+def _canonical_pd_coordinates(events: Sequence[PDTransferEvent]) -> tuple[RankCoord, ...]:
+    if not events:
+        return ()
+    replicas = max(event.coord.replica for event in events) + 1
+    pipeline = max(event.coord.pp for event in events) + 1
+    context = max(event.coord.cp for event in events) + 1
+    experts = max(event.coord.ep for event in events) + 1
+    tensors = max(event.coord.tp for event in events) + 1
+    if replicas * pipeline * context * experts * tensors != len(events):
+        return ()
+    return tuple(
+        RankCoord(replica=replica, pp=pp, cp=cp, ep=ep, tp=tp)
+        for replica in range(replicas)
+        for pp in range(pipeline)
+        for cp in range(context)
+        for ep in range(experts)
+        for tp in range(tensors)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class ParallelEventBundle:
+    """All inference communication dimensions built from one canonical configuration."""
+
+    tp: ParallelEventReport
+    pp: ParallelEventReport
+    ep: ParallelEventReport
+    cp: ParallelEventReport
+    pd: PDTransferReport
+
+    def __post_init__(self) -> None:
+        expected = (
+            ("tp", self.tp),
+            ("pp", self.pp),
+            ("ep", self.ep),
+            ("cp", self.cp),
+        )
+        if any(
+            not isinstance(report, ParallelEventReport) or report.dimension != dimension
+            for dimension, report in expected
+        ):
+            raise ConfigError("bundle TP/PP/EP/CP reports must match their dimensions.")
+        if not isinstance(self.pd, PDTransferReport):
+            raise ConfigError("bundle pd must be a PDTransferReport.")
+        stage_counts = {report.pipeline_stage_count for _dimension, report in expected}
+        if len(stage_counts) != 1:
+            raise ConfigError("bundle reports must use one matching pipeline_stage_count.")
 
 
 def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
@@ -523,6 +778,273 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         assumptions,
         boundaries,
         pipeline_stage_count=parallel.pp,
+    )
+
+
+def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
+    """Model uniform MoE dispatch/combine AllToAll traffic per pipeline stage."""
+
+    validated = _canonical_validated(validated)
+    parallel = validated.parallel
+    assumptions = (
+        "Uniform routing is an explicit estimate assumption, not measured router behavior.",
+        "Every EP source rank uses validated equal local active-token ownership.",
+        "ep=1 emits no network events; the exact zero is retained by this report.",
+    )
+    boundaries = (
+        "Models activation payload bytes for MoE dispatch and combine only.",
+        "Excludes load imbalance, router metadata, capacity padding, token drop, and DeepEP.",
+        "Excludes topology mapping, runtime fusion, overlap, contention, and time.",
+    )
+    if parallel.ep == 1:
+        return ParallelEventReport(
+            "ep", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+        )
+    moe = validated.model.moe
+    if moe is None:
+        raise ConfigError("EP events require a MoE model when ep>1.")
+
+    payload_hidden = (
+        validated.model.hidden_size // parallel.tp
+        if parallel.ep_payload_sharded_by_tp
+        else validated.model.hidden_size
+    )
+    stage_moe_layers = _stage_moe_layer_counts(
+        validated.pipeline_layers,
+        dense_layers=moe.dense_layers,
+    )
+    events = []
+    for stage, local_moe_layers in enumerate(stage_moe_layers):
+        if local_moe_layers == 0:
+            continue
+        for phase, workload_invocations in (
+            ("prefill", validated.series.prefill),
+            ("decode", validated.series.decode),
+        ):
+            if not workload_invocations:
+                continue
+            for boundary in _EP_BOUNDARIES:
+                invocations = tuple(
+                    _event_invocation(
+                        invocation,
+                        phase=phase,
+                        active_tokens=_local_active_tokens(validated, invocation),
+                        hidden_size=moe.top_k * payload_hidden,
+                        element_bytes=validated.model.activation_dtype.bytes,
+                        repeat_count=local_moe_layers,
+                        traffic_builder=lambda elements, element_bytes: uniform_pairwise_alltoall(
+                            elements,
+                            element_bytes,
+                            parallel.ep,
+                            parallel.collective_padding,
+                        ),
+                    )
+                    for invocation in workload_invocations
+                )
+                events.append(
+                    ParallelCommunicationEvent(
+                        id=f"ep.{phase}.stage_{stage}.{boundary}.alltoall",
+                        name=f"EP {phase} stage {stage} MoE {boundary} alltoall estimate",
+                        dimension="ep",
+                        phase=phase,
+                        boundary=boundary,
+                        primitive="alltoall",
+                        group_size=parallel.ep,
+                        group_multiplicity=parallel.replicas * parallel.cp * parallel.tp,
+                        invocations=invocations,
+                        pipeline_stage=stage,
+                        top_k=moe.top_k,
+                    )
+                )
+    return ParallelEventReport(
+        "ep",
+        tuple(events),
+        assumptions,
+        boundaries,
+        pipeline_stage_count=parallel.pp,
+    )
+
+
+def build_cp_events(
+    validated: ValidatedConfiguration,
+    layout: KVLayout | None = None,
+) -> ParallelEventReport:
+    """Model prefill KV context exchange as a ring AllGather per local layer."""
+
+    validated = _canonical_validated(validated)
+    parallel = validated.parallel
+    assumptions = (
+        "CP events use validated equal contiguous sequence shards.",
+        "Ring KV exchange is modeled as AllGather with M equal to the final gathered KV message.",
+        "cp=1 emits no network events; the exact zero is retained by this report.",
+    )
+    boundaries = (
+        "Models one canonical TP-local KV block exchange per local layer and prefill invocation.",
+        "Excludes decode CP, attention compute, topology, overlap, contention, and time.",
+    )
+    expected_layout = build_kv_layout(validated.model, parallel)
+    selected_layout = expected_layout if layout is None else layout
+    if not isinstance(selected_layout, KVLayout) or selected_layout != expected_layout:
+        raise ConfigError("layout must match the model and parallel config in validated.")
+    if parallel.cp == 1:
+        return ParallelEventReport(
+            "cp", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+        )
+
+    events = []
+    group_multiplicity = parallel.replicas * parallel.ep * parallel.tp
+    for stage, local_layers in enumerate(validated.pipeline_layers):
+        invocations = tuple(
+            _event_invocation(
+                invocation,
+                phase="prefill",
+                active_tokens=_local_active_tokens(validated, invocation),
+                hidden_size=(
+                    parallel.cp * selected_layout.local_elements_per_token_per_layer
+                ),
+                element_bytes=validated.model.kv_dtype.bytes,
+                repeat_count=local_layers,
+                traffic_builder=lambda elements, element_bytes: ring_allgather(
+                    elements, element_bytes, parallel.cp, False
+                ),
+            )
+            for invocation in validated.series.prefill
+        )
+        if not invocations:
+            continue
+        events.append(
+            ParallelCommunicationEvent(
+                id=f"cp.prefill.stage_{stage}.{_CP_BOUNDARY}.allgather",
+                name=f"CP prefill stage {stage} KV context exchange allgather",
+                dimension="cp",
+                phase="prefill",
+                boundary=_CP_BOUNDARY,
+                primitive="allgather",
+                group_size=parallel.cp,
+                group_multiplicity=group_multiplicity,
+                invocations=invocations,
+                pipeline_stage=stage,
+            )
+        )
+    return ParallelEventReport(
+        "cp",
+        tuple(events),
+        assumptions,
+        boundaries,
+        pipeline_stage_count=parallel.pp,
+    )
+
+
+def build_pd_events(
+    validated: ValidatedConfiguration,
+    kv_report: KVPlacementReport | None,
+    *,
+    destination_layout: KVLayout | None = None,
+    destination_parallel: ParallelConfig | None = None,
+) -> PDTransferReport:
+    """Build one byte-exact P2P KV transfer for every matching PD rank coordinate."""
+
+    validated = _canonical_validated(validated)
+    assumptions = (
+        "PD v1 maps source and destination canonical rank coordinates one-to-one.",
+        "The configured payload mode selects effective populated bytes or allocated bytes.",
+    )
+    boundaries = (
+        "Endpoint node and local-GPU evidence is retained without classifying link scope.",
+        "Excludes resharding, protocol overhead, topology bandwidth, overlap, contention, and time.",
+    )
+    pd = validated.topology.pd
+    if pd is None or not pd.enabled:
+        return PDTransferReport((), assumptions, boundaries)
+    expected_source_layout = build_kv_layout(validated.model, validated.parallel)
+    if kv_report is None:
+        kv_report = calculate_kv_report(validated, expected_source_layout)
+    else:
+        if not isinstance(kv_report, KVPlacementReport):
+            raise ConfigError("kv_report must be a canonical KVPlacementReport when PD is enabled.")
+        calculate_capacity = bool(
+            kv_report.capacity is not None
+            and kv_report.capacity.max_uniform_batch is not None
+        )
+        expected_kv_report = calculate_kv_report(
+            validated,
+            expected_source_layout,
+            calculate_capacity=calculate_capacity,
+        )
+        if kv_report != expected_kv_report:
+            raise ConfigError("kv_report must match the canonical report for validated.")
+    selected_destination_parallel = (
+        validated.parallel if destination_parallel is None else destination_parallel
+    )
+    if not isinstance(selected_destination_parallel, ParallelConfig):
+        raise ConfigError("destination_parallel must use the matching source rank lattice in PD v1.")
+    try:
+        destination_coords = iter_rank_coords(selected_destination_parallel)
+        destination_layers = pipeline_layer_allocation(
+            validated.model.num_layers,
+            selected_destination_parallel,
+        )
+    except ConfigError as error:
+        raise ConfigError(
+            "destination_parallel must use the matching source rank lattice in PD v1."
+        ) from error
+    if (
+        destination_coords != validated.rank_coords
+        or destination_layers != validated.pipeline_layers
+    ):
+        raise ConfigError("destination_parallel must use the matching source rank lattice in PD v1.")
+    expected_destination_layout = build_kv_layout(
+        validated.model, selected_destination_parallel
+    )
+    selected_destination_layout = (
+        expected_destination_layout if destination_layout is None else destination_layout
+    )
+    if (
+        not isinstance(selected_destination_layout, KVLayout)
+        or selected_destination_layout != expected_destination_layout
+        or selected_destination_layout != kv_report.layout
+    ):
+        raise ConfigError("destination_layout must use the matching source KV layout in PD v1.")
+
+    gpus_per_node = validated.topology.gpus_per_node
+    events = []
+    for rank in kv_report.ranks:
+        node_slot, local_gpu = divmod(rank.linear_rank, gpus_per_node)
+        payload_bytes = (
+            rank.bytes.total_populated_bytes
+            if pd.payload_mode == "effective"
+            else rank.bytes.allocated_bytes
+        )
+        events.append(
+            PDTransferEvent(
+                id=f"pd.rank_{rank.linear_rank}.{pd.payload_mode}",
+                linear_rank=rank.linear_rank,
+                coord=rank.coord,
+                source_node=pd.source_nodes[node_slot],
+                source_local_gpu=local_gpu,
+                destination_node=pd.destination_nodes[node_slot],
+                destination_local_gpu=local_gpu,
+                payload_mode=pd.payload_mode,
+                payload_bytes=payload_bytes,
+                traffic=p2p(payload_bytes, 1),
+            )
+        )
+    return PDTransferReport(tuple(events), assumptions, boundaries)
+
+
+def build_parallel_events(
+    validated: ValidatedConfiguration,
+    kv_report: KVPlacementReport | None = None,
+) -> ParallelEventBundle:
+    """Compose TP, PP, EP, CP, and PD reports from one validated configuration."""
+
+    validated = _canonical_validated(validated)
+    return ParallelEventBundle(
+        tp=build_tp_events(validated),
+        pp=build_pp_events(validated),
+        ep=build_ep_events(validated),
+        cp=build_cp_events(validated),
+        pd=build_pd_events(validated, kv_report),
     )
 
 
@@ -710,6 +1232,22 @@ def _local_active_tokens(
     )
 
 
+def _stage_moe_layer_counts(
+    stage_layers: Sequence[int],
+    *,
+    dense_layers: int,
+) -> tuple[int, ...]:
+    """Intersect contiguous PP layer ranges with the model's MoE layer suffix."""
+
+    counts = []
+    stage_start = 0
+    for layer_count in stage_layers:
+        stage_end = stage_start + layer_count
+        counts.append(max(stage_end - max(stage_start, dense_layers), 0))
+        stage_start = stage_end
+    return tuple(counts)
+
+
 def _canonical_validated(validated: object) -> ValidatedConfiguration:
     if not isinstance(validated, ValidatedConfiguration):
         raise ConfigError("validated must be a ValidatedConfiguration.")
@@ -729,9 +1267,16 @@ def _canonical_validated(validated: object) -> ValidatedConfiguration:
 
 
 __all__ = [
+    "PDTransferEvent",
+    "PDTransferReport",
     "ParallelCommunicationEvent",
+    "ParallelEventBundle",
     "ParallelEventInvocation",
     "ParallelEventReport",
+    "build_cp_events",
+    "build_ep_events",
+    "build_parallel_events",
+    "build_pd_events",
     "build_pp_events",
     "build_tp_events",
     "tp_events_for_uniform_decode",

@@ -222,6 +222,7 @@ class ParallelConfig:
     kv_head_policy: Literal["strict", "replicate_to_divisible"] = "strict"
     pp_layer_allocation: tuple[int, ...] | Sequence[int] | None = None
     collective_padding: bool = False
+    ep_payload_sharded_by_tp: bool = False
 
     def __post_init__(self) -> None:
         for field_name in ("tp", "pp", "ep", "cp", "replicas"):
@@ -232,6 +233,8 @@ class ParallelConfig:
             raise ConfigError("kv_head_policy must be 'strict' or 'replicate_to_divisible'.")
         if not isinstance(self.collective_padding, bool):
             raise ConfigError("collective_padding must be true or false.")
+        if not isinstance(self.ep_payload_sharded_by_tp, bool):
+            raise ConfigError("ep_payload_sharded_by_tp must be true or false.")
         if self.pp_layer_allocation is not None:
             allocation = _require_sequence(self.pp_layer_allocation, "pp_layer_allocation")
             if len(allocation) != self.pp:
