@@ -1,0 +1,162 @@
+"""Immutable calculation-output contracts shared by all calculator stages."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from decimal import Decimal
+from enum import Enum
+from types import MappingProxyType
+from typing import Mapping, Sequence
+
+from .model import ConfigError
+
+
+class ResultClass(Enum):
+    EXACT = "exact"
+    LOWER_BOUND = "lower_bound"
+    ESTIMATE = "estimate"
+
+
+_BYTE_UNITS = frozenset({"bytes", "B"})
+_TIME_UNITS = frozenset({"seconds", "s", "milliseconds", "ms", "microseconds", "us", "nanoseconds", "ns"})
+
+
+def _nonempty_text(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{field_name} must be non-empty text.")
+    return value
+
+
+def _nonempty_sequence(value: object, field_name: str) -> tuple[object, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ConfigError(f"{field_name} must be a non-empty sequence.")
+    result = tuple(value)
+    if not result:
+        raise ConfigError(f"{field_name} must not be empty.")
+    return result
+
+
+def _frozen_mapping(value: object, field_name: str) -> Mapping[str, object]:
+    if not isinstance(value, Mapping):
+        raise ConfigError(f"{field_name} must be a mapping.")
+    return MappingProxyType(dict(value))
+
+
+@dataclass(frozen=True)
+class Metric:
+    id: str
+    name: str
+    value: object
+    unit: str
+    result_class: ResultClass
+
+    def __post_init__(self) -> None:
+        _nonempty_text(self.id, "metric id")
+        _nonempty_text(self.name, "metric name")
+        _nonempty_text(self.unit, "metric.unit")
+        if not isinstance(self.result_class, ResultClass):
+            raise ConfigError("metric.result_class must be a ResultClass.")
+        if self.unit in _BYTE_UNITS and (isinstance(self.value, bool) or not isinstance(self.value, int)):
+            raise ConfigError("bytes metric values must be integers.")
+        if self.unit in _TIME_UNITS and not isinstance(self.value, Decimal):
+            raise ConfigError("time metric values must be Decimal instances.")
+
+
+@dataclass(frozen=True)
+class CalculationStep:
+    id: str
+    title: str
+    formula: str = ""
+    substitution: str = ""
+    intermediates: tuple[str, ...] | Sequence[str] | Mapping[str, object] = field(default_factory=tuple)
+    metric: Metric | None = None
+    engineering_meaning: str = ""
+    follow_up_ids: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
+    boundaries: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
+    provenance: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
+    assumptions: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
+    user_visible: bool = True
+
+    def __post_init__(self) -> None:
+        _nonempty_text(self.id, "step id")
+        _nonempty_text(self.title, "step title")
+        if not isinstance(self.metric, Metric):
+            raise ConfigError("metric must be a Metric.")
+        if not isinstance(self.user_visible, bool):
+            raise ConfigError("user_visible must be true or false.")
+        if not self.user_visible:
+            return
+        for field_name in ("formula", "substitution", "engineering_meaning"):
+            _nonempty_text(getattr(self, field_name), field_name)
+        if isinstance(self.intermediates, Mapping):
+            if not self.intermediates:
+                raise ConfigError("intermediates must not be empty.")
+            object.__setattr__(self, "intermediates", _frozen_mapping(self.intermediates, "intermediates"))
+        else:
+            intermediates = _nonempty_sequence(self.intermediates, "intermediates")
+            object.__setattr__(self, "intermediates", intermediates)
+        for field_name in ("follow_up_ids", "boundaries", "provenance", "assumptions"):
+            values = _nonempty_sequence(getattr(self, field_name), field_name)
+            for value in values:
+                _nonempty_text(value, field_name)
+            object.__setattr__(self, field_name, values)
+
+
+@dataclass(frozen=True)
+class Invocation:
+    id: str
+    name: str
+    inputs: Mapping[str, object] = field(default_factory=dict)
+    outputs: Mapping[str, object] = field(default_factory=dict)
+    provenance: tuple[str, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        _nonempty_text(self.id, "invocation id")
+        _nonempty_text(self.name, "invocation name")
+        object.__setattr__(self, "inputs", _frozen_mapping(self.inputs, "inputs"))
+        object.__setattr__(self, "outputs", _frozen_mapping(self.outputs, "outputs"))
+        provenance = tuple(self.provenance)
+        if not all(isinstance(value, str) for value in provenance):
+            raise ConfigError("provenance must contain text entries.")
+        object.__setattr__(self, "provenance", provenance)
+
+
+@dataclass(frozen=True)
+class CommunicationEvent:
+    id: str
+    name: str
+    payload_bytes: int
+    result_class: ResultClass
+    source: str | None = None
+    destination: str | None = None
+    duration_seconds: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        _nonempty_text(self.id, "communication event id")
+        _nonempty_text(self.name, "communication event name")
+        if isinstance(self.payload_bytes, bool) or not isinstance(self.payload_bytes, int) or self.payload_bytes < 0:
+            raise ConfigError("payload_bytes must be a non-negative integer.")
+        if not isinstance(self.result_class, ResultClass):
+            raise ConfigError("result_class must be a ResultClass.")
+        if self.duration_seconds is not None and not isinstance(self.duration_seconds, Decimal):
+            raise ConfigError("duration_seconds must be a Decimal when provided.")
+
+
+@dataclass(frozen=True)
+class CalculationReport:
+    invocations: tuple[Invocation, ...] = field(default_factory=tuple)
+    steps: tuple[CalculationStep, ...] = field(default_factory=tuple)
+    communication_events: tuple[CommunicationEvent, ...] = field(default_factory=tuple)
+    metrics: tuple[Metric, ...] = field(default_factory=tuple)
+
+    def __post_init__(self) -> None:
+        for field_name, expected_type in (
+            ("invocations", Invocation),
+            ("steps", CalculationStep),
+            ("communication_events", CommunicationEvent),
+            ("metrics", Metric),
+        ):
+            values = tuple(getattr(self, field_name))
+            if not all(isinstance(value, expected_type) for value in values):
+                raise ConfigError(f"{field_name} contains an invalid value.")
+            object.__setattr__(self, field_name, values)
