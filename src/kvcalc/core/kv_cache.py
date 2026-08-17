@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -41,6 +42,83 @@ class KVLayout:
     boundaries: tuple[str, ...]
     provenance: tuple[str, ...]
     result_class: ResultClass = ResultClass.EXACT
+
+    def __post_init__(self) -> None:
+        if self.cache_family not in ("mha", "gqa", "mqa", "mla_absorbed", "mla_naive"):
+            raise ConfigError(
+                "cache_family must be 'mha', 'gqa', 'mqa', 'mla_absorbed', or 'mla_naive'."
+            )
+        if self.tp_behavior not in ("sharded", "replicated", "replicate_to_divisible"):
+            raise ConfigError(
+                "tp_behavior must be 'sharded', 'replicated', or 'replicate_to_divisible'."
+            )
+        if self.result_class is not ResultClass.EXACT:
+            raise ConfigError("result_class must be ResultClass.EXACT for a KV layout.")
+
+        integer_fields = (
+            "logical_elements_per_token",
+            "logical_bytes_per_token",
+            "elements_per_token_per_layer",
+            "bytes_per_token_per_layer",
+            "local_elements_per_token_per_layer",
+            "local_bytes_per_token_per_layer",
+            "tp_degree",
+            "stored_cluster_elements_per_layer",
+            "stored_cluster_bytes_per_layer",
+        )
+        _require_positive_ints(**{name: getattr(self, name) for name in integer_fields})
+
+        for field_name in ("formula", "substitution"):
+            _require_nonempty_text(getattr(self, field_name), field_name)
+        for field_name in ("assumptions", "boundaries", "provenance"):
+            object.__setattr__(
+                self,
+                field_name,
+                _nonempty_text_sequence(getattr(self, field_name), field_name),
+            )
+
+        if not isinstance(self.intermediates, Mapping):
+            raise ConfigError("intermediates must be a mapping.")
+        frozen_intermediates = (
+            self.intermediates
+            if isinstance(self.intermediates, FrozenMapping)
+            else FrozenMapping(self.intermediates, "intermediates")
+        )
+        object.__setattr__(self, "intermediates", frozen_intermediates)
+        element_bytes = frozen_intermediates.get("element_bytes")
+        if isinstance(element_bytes, bool) or not isinstance(element_bytes, int) or element_bytes <= 0:
+            raise ConfigError("intermediates.element_bytes must be a positive integer.")
+
+        _require_equal(
+            "logical_bytes_per_token",
+            self.logical_bytes_per_token,
+            self.logical_elements_per_token * element_bytes,
+            "logical_elements_per_token * intermediates.element_bytes",
+        )
+        _require_equal(
+            "bytes_per_token_per_layer",
+            self.bytes_per_token_per_layer,
+            self.elements_per_token_per_layer * element_bytes,
+            "elements_per_token_per_layer * intermediates.element_bytes",
+        )
+        _require_equal(
+            "local_bytes_per_token_per_layer",
+            self.local_bytes_per_token_per_layer,
+            self.local_elements_per_token_per_layer * element_bytes,
+            "local_elements_per_token_per_layer * intermediates.element_bytes",
+        )
+        _require_equal(
+            "stored_cluster_elements_per_layer",
+            self.stored_cluster_elements_per_layer,
+            self.local_elements_per_token_per_layer * self.tp_degree,
+            "local_elements_per_token_per_layer * tp_degree",
+        )
+        _require_equal(
+            "stored_cluster_bytes_per_layer",
+            self.stored_cluster_bytes_per_layer,
+            self.stored_cluster_elements_per_layer * element_bytes,
+            "stored_cluster_elements_per_layer * intermediates.element_bytes",
+        )
 
     @property
     def family(self) -> CacheFamily:
@@ -405,3 +483,26 @@ def _require_positive_ints(**values: object) -> None:
     for field_name, value in values.items():
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
             raise ConfigError(f"{field_name} must be a positive integer.")
+
+
+def _require_nonempty_text(value: object, field_name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{field_name} must be non-empty text.")
+    return value
+
+
+def _nonempty_text_sequence(value: object, field_name: str) -> tuple[str, ...]:
+    if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
+        raise ConfigError(f"{field_name} must be a non-empty text sequence.")
+    normalized = tuple(value)
+    if not normalized:
+        raise ConfigError(f"{field_name} must be a non-empty text sequence.")
+    for index, item in enumerate(normalized):
+        if not isinstance(item, str) or not item.strip():
+            raise ConfigError(f"{field_name}[{index}] must be non-empty text.")
+    return normalized
+
+
+def _require_equal(field_name: str, actual: int, expected: int, expression: str) -> None:
+    if actual != expected:
+        raise ConfigError(f"{field_name} must equal {expression} ({expected}).")

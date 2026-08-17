@@ -17,7 +17,7 @@ from kvcalc.domain.model import (
     ParallelConfig,
     StandardAttention,
 )
-from kvcalc.domain.results import ResultClass
+from kvcalc.domain.results import FrozenMapping, ResultClass
 
 
 def _standard_model(
@@ -61,6 +61,31 @@ def _mla_model(*, cache_mode, kv_dtype=DataType.BF16):
         kv_dtype=kv_dtype,
         provenance="test MLA configuration",
     )
+
+
+def _direct_layout(**overrides):
+    values = {
+        "cache_family": "gqa",
+        "logical_elements_per_token": 8,
+        "logical_bytes_per_token": 16,
+        "elements_per_token_per_layer": 4,
+        "bytes_per_token_per_layer": 8,
+        "local_elements_per_token_per_layer": 2,
+        "local_bytes_per_token_per_layer": 4,
+        "tp_degree": 2,
+        "tp_behavior": "sharded",
+        "stored_cluster_elements_per_layer": 4,
+        "stored_cluster_bytes_per_layer": 8,
+        "formula": "L * E * b",
+        "substitution": "2 * 4 * 2 = 16 bytes/token",
+        "intermediates": {"element_bytes": 2},
+        "assumptions": ("One test assumption.",),
+        "boundaries": ("One test boundary.",),
+        "provenance": ("One test source.",),
+        "result_class": ResultClass.EXACT,
+    }
+    values.update(overrides)
+    return KVLayout(**values)
 
 
 def test_llama_31_8b_bf16_is_128_kib_per_token():
@@ -236,6 +261,101 @@ def test_layout_explanation_is_complete_ascii_and_independently_checkable():
             *layout.provenance,
         )
     )
+
+
+def test_direct_layout_construction_recursively_freezes_caller_owned_values():
+    intermediates = {"element_bytes": 2, "nested": {"values": [1, 2]}}
+    assumptions = ["One test assumption."]
+    layout = _direct_layout(intermediates=intermediates, assumptions=assumptions)
+
+    intermediates["element_bytes"] = 4
+    intermediates["nested"]["values"].append(3)
+    assumptions.append("A later mutation.")
+
+    assert isinstance(layout.intermediates, FrozenMapping)
+    assert isinstance(layout.intermediates["nested"], FrozenMapping)
+    assert layout.intermediates["element_bytes"] == 2
+    assert layout.intermediates["nested"]["values"] == (1, 2)
+    assert layout.assumptions == ("One test assumption.",)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "invalid"),
+    [
+        ("cache_family", "unknown"),
+        ("tp_behavior", "unknown"),
+        ("result_class", ResultClass.ESTIMATE),
+    ],
+)
+def test_direct_layout_rejects_unknown_enums_and_non_exact_results(field_name, invalid):
+    with pytest.raises(ConfigError, match=field_name):
+        _direct_layout(**{field_name: invalid})
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "logical_elements_per_token",
+        "logical_bytes_per_token",
+        "elements_per_token_per_layer",
+        "bytes_per_token_per_layer",
+        "local_elements_per_token_per_layer",
+        "local_bytes_per_token_per_layer",
+        "tp_degree",
+        "stored_cluster_elements_per_layer",
+        "stored_cluster_bytes_per_layer",
+    ],
+)
+def test_direct_layout_requires_positive_integer_shape_and_byte_fields(field_name):
+    with pytest.raises(ConfigError, match=field_name):
+        _direct_layout(**{field_name: 0})
+
+    with pytest.raises(ConfigError, match=field_name):
+        _direct_layout(**{field_name: True})
+
+
+@pytest.mark.parametrize("field_name", ["formula", "substitution"])
+@pytest.mark.parametrize("invalid", ["", "   ", None])
+def test_direct_layout_requires_nonempty_formula_text(field_name, invalid):
+    with pytest.raises(ConfigError, match=field_name):
+        _direct_layout(**{field_name: invalid})
+
+
+@pytest.mark.parametrize("field_name", ["assumptions", "boundaries", "provenance"])
+@pytest.mark.parametrize("invalid", [(), ("",), ("valid", 1), "not-a-sequence"])
+def test_direct_layout_requires_nonempty_text_sequences(field_name, invalid):
+    with pytest.raises(ConfigError, match=field_name):
+        _direct_layout(**{field_name: invalid})
+
+
+@pytest.mark.parametrize("invalid", [None, [], "mapping", 1])
+def test_direct_layout_requires_intermediates_mapping(invalid):
+    with pytest.raises(ConfigError, match="intermediates"):
+        _direct_layout(intermediates=invalid)
+
+
+@pytest.mark.parametrize(
+    "intermediates",
+    [{}, {"other": 2}, {"element_bytes": 0}, {"element_bytes": True}],
+)
+def test_direct_layout_requires_positive_integer_element_bytes_intermediate(intermediates):
+    with pytest.raises(ConfigError, match="intermediates.element_bytes"):
+        _direct_layout(intermediates=intermediates)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "invalid"),
+    [
+        ("logical_bytes_per_token", 15),
+        ("bytes_per_token_per_layer", 7),
+        ("local_bytes_per_token_per_layer", 3),
+        ("stored_cluster_bytes_per_layer", 7),
+        ("stored_cluster_elements_per_layer", 5),
+    ],
+)
+def test_direct_layout_rejects_inconsistent_units_and_tp_cluster_shape(field_name, invalid):
+    with pytest.raises(ConfigError, match=field_name):
+        _direct_layout(**{field_name: invalid})
 
 
 @pytest.mark.parametrize("bad_model", [None, True, object()])
