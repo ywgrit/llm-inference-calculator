@@ -51,24 +51,20 @@ def _require_efficiency(value: object, field_name: str) -> None:
         raise ConfigError(f"{field_name} must be in (0, 1].")
 
 
-class DataType(Enum):
-    FP32 = (4, "FP32")
-    FP16 = (2, "FP16")
-    BF16 = (2, "BF16")
-    FP8 = (1, "FP8")
-    INT8 = (1, "INT8")
-
-    @property
-    def value(self) -> int:
-        return self._value_[0]
+class DataType(str, Enum):
+    FP32 = "fp32"
+    FP16 = "fp16"
+    BF16 = "bf16"
+    FP8 = "fp8"
+    INT8 = "int8"
 
     @property
     def bytes(self) -> int:
-        return self.value
+        return {DataType.FP32: 4, DataType.FP16: 2, DataType.BF16: 2, DataType.FP8: 1, DataType.INT8: 1}[self]
 
     @property
     def label(self) -> str:
-        return self._value_[1]
+        return self.name
 
 
 @dataclass(frozen=True)

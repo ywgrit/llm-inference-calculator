@@ -17,9 +17,11 @@ from .results import (
     CalculationReport,
     CalculationStep,
     CommunicationEvent,
+    FrozenMapping,
     Invocation,
     Metric,
     ResultClass,
+    to_plain_data,
 )
 
 __all__ = [
@@ -29,6 +31,7 @@ __all__ = [
     "ConfigError",
     "DataType",
     "EstimatorConfig",
+    "FrozenMapping",
     "Invocation",
     "MLAAttention",
     "Metric",
@@ -40,4 +43,5 @@ __all__ = [
     "StandardAttention",
     "TopologyConfig",
     "WorkloadConfig",
+    "to_plain_data",
 ]

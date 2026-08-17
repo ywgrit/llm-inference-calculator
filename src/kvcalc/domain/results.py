@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from types import MappingProxyType
-from typing import Mapping, Sequence
+from typing import Iterator, Mapping, Sequence
 
 from .model import ConfigError
 
@@ -27,19 +27,73 @@ def _nonempty_text(value: object, field_name: str) -> str:
     return value
 
 
-def _nonempty_sequence(value: object, field_name: str) -> tuple[object, ...]:
+def _sequence(value: object, field_name: str, *, allow_empty: bool) -> tuple[object, ...]:
     if isinstance(value, (str, bytes)) or not isinstance(value, Sequence):
-        raise ConfigError(f"{field_name} must be a non-empty sequence.")
+        raise ConfigError(f"{field_name} must be a sequence.")
     result = tuple(value)
-    if not result:
+    if not allow_empty and not result:
         raise ConfigError(f"{field_name} must not be empty.")
     return result
 
 
-def _frozen_mapping(value: object, field_name: str) -> Mapping[str, object]:
+def _nonempty_sequence(value: object, field_name: str) -> tuple[object, ...]:
+    return _sequence(value, field_name, allow_empty=False)
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class FrozenMapping(Mapping[str, object]):
+    """A recursively immutable mapping with explicit conversion for renderers."""
+
+    _items: tuple[tuple[str, object], ...]
+    _index: Mapping[str, object]
+
+    def __init__(self, values: Mapping[str, object]) -> None:
+        items = tuple((key, _freeze_data(value)) for key, value in values.items())
+        object.__setattr__(self, "_items", items)
+        object.__setattr__(self, "_index", MappingProxyType(dict(items)))
+
+    def __getitem__(self, key: str) -> object:
+        return self._index[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._index)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+
+def _freeze_data(value: object) -> object:
+    if isinstance(value, FrozenMapping):
+        return value
+    if isinstance(value, Mapping):
+        return FrozenMapping(value)
+    if isinstance(value, (str, bytes)):
+        return value
+    if isinstance(value, Sequence):
+        return tuple(_freeze_data(item) for item in value)
+    if isinstance(value, frozenset):
+        return frozenset(_freeze_data(item) for item in value)
+    if isinstance(value, set):
+        return frozenset(_freeze_data(item) for item in value)
+    return value
+
+
+def to_plain_data(value: object) -> object:
+    """Convert domain-frozen nested data to standard renderer-friendly values."""
+
+    if isinstance(value, FrozenMapping):
+        return {key: to_plain_data(item) for key, item in value.items()}
+    if isinstance(value, tuple):
+        return [to_plain_data(item) for item in value]
+    if isinstance(value, frozenset):
+        return [to_plain_data(item) for item in value]
+    return value
+
+
+def _frozen_mapping(value: object, field_name: str) -> FrozenMapping:
     if not isinstance(value, Mapping):
         raise ConfigError(f"{field_name} must be a mapping.")
-    return MappingProxyType(dict(value))
+    return FrozenMapping(value)
 
 
 def _nonempty_display_content(value: object, field_name: str) -> None:
@@ -67,20 +121,24 @@ class Metric:
             raise ConfigError("metric.result_class must be a ResultClass.")
         if self.unit in _BYTE_UNITS and (isinstance(self.value, bool) or not isinstance(self.value, int)):
             raise ConfigError("bytes metric values must be integers.")
+        if self.unit in _BYTE_UNITS and self.value < 0:
+            raise ConfigError("bytes metric values must be non-negative.")
         if self.unit in _TIME_UNITS and not isinstance(self.value, Decimal):
             raise ConfigError("time metric values must be Decimal instances.")
         if self.unit in _TIME_UNITS and not self.value.is_finite():
             raise ConfigError("time metric values must be finite.")
+        if self.unit in _TIME_UNITS and self.value < 0:
+            raise ConfigError("time metric values must be non-negative.")
 
 
 @dataclass(frozen=True)
 class CalculationStep:
     id: str
     title: str
+    metric: Metric
     formula: str = ""
     substitution: str = ""
     intermediates: tuple[str, ...] | Sequence[str] | Mapping[str, object] = field(default_factory=tuple)
-    metric: Metric | None = None
     engineering_meaning: str = ""
     follow_up_ids: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
     boundaries: tuple[str, ...] | Sequence[str] = field(default_factory=tuple)
@@ -131,9 +189,9 @@ class Invocation:
         _nonempty_text(self.name, "invocation name")
         object.__setattr__(self, "inputs", _frozen_mapping(self.inputs, "inputs"))
         object.__setattr__(self, "outputs", _frozen_mapping(self.outputs, "outputs"))
-        provenance = tuple(self.provenance)
-        if not all(isinstance(value, str) for value in provenance):
-            raise ConfigError("provenance must contain text entries.")
+        provenance = _sequence(self.provenance, "provenance", allow_empty=True)
+        for value in provenance:
+            _nonempty_text(value, "provenance")
         object.__setattr__(self, "provenance", provenance)
 
 
@@ -158,6 +216,8 @@ class CommunicationEvent:
             raise ConfigError("duration_seconds must be a Decimal when provided.")
         if self.duration_seconds is not None and not self.duration_seconds.is_finite():
             raise ConfigError("duration_seconds must be finite when provided.")
+        if self.duration_seconds is not None and self.duration_seconds < 0:
+            raise ConfigError("duration_seconds must be non-negative when provided.")
 
 
 @dataclass(frozen=True)
@@ -174,7 +234,7 @@ class CalculationReport:
             ("communication_events", CommunicationEvent),
             ("metrics", Metric),
         ):
-            values = tuple(getattr(self, field_name))
+            values = _sequence(getattr(self, field_name), field_name, allow_empty=True)
             if not all(isinstance(value, expected_type) for value in values):
                 raise ConfigError(f"{field_name} contains an invalid value.")
             object.__setattr__(self, field_name, values)

@@ -28,12 +28,21 @@ from kvcalc.domain.model import (
     ],
 )
 def test_data_types_expose_their_byte_counts(data_type, byte_count):
-    assert data_type.value == byte_count
     assert data_type.bytes == byte_count
 
 
 def test_bf16_has_a_stable_label():
     assert DataType.BF16.label == "BF16"
+
+
+@pytest.mark.parametrize("data_type", list(DataType))
+def test_data_type_values_are_unique_json_safe_stable_ids(data_type):
+    assert isinstance(data_type.value, str)
+    assert DataType(data_type.value) is data_type
+
+
+def test_data_type_can_be_constructed_from_its_stable_bf16_id():
+    assert DataType("bf16") is DataType.BF16
 
 
 def test_standard_model_infers_head_dimension_from_hidden_size():
