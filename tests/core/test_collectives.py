@@ -43,7 +43,7 @@ def test_group_size_one_preserves_message_without_network_traffic(factory) -> No
     assert traffic.padded_elements == 11
     assert traffic.message_bytes == 22
     assert traffic.padding_bytes == 0
-    assert traffic.chunk_bytes == 0
+    assert traffic.chunk_bytes == 22
     assert traffic.send_bytes_per_rank == 0
     assert traffic.recv_bytes_per_rank == 0
     assert traffic.aggregate_injected_bytes == 0
@@ -68,6 +68,24 @@ def test_padding_is_explicit_and_integer() -> None:
     assert traffic.aggregate_injected_bytes == 72
     assert traffic.aggregate_received_bytes == 72
     assert traffic.steps == 3
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [ring_allgather, ring_reducescatter, uniform_pairwise_alltoall],
+)
+def test_padded_collective_audits_logical_and_algorithm_message_bytes(factory) -> None:
+    traffic = factory(elements=10, element_bytes=2, ranks=4, pad=True)
+
+    assert traffic.logical_message_bytes == 20
+    assert traffic.message_bytes == 24
+    assert traffic.padding_bytes == 4
+    assert traffic.logical_message_bytes + traffic.padding_bytes == traffic.message_bytes
+    for audit_text in (traffic.formula, traffic.substitution, " ".join(traffic.assumptions)):
+        assert "after explicit padding" in audit_text
+    assert "logical_message_bytes=20 bytes" in traffic.substitution
+    assert "padding_bytes=4 bytes" in traffic.substitution
+    assert "M=24 bytes" in traffic.substitution
 
 
 @pytest.mark.parametrize(
@@ -228,11 +246,22 @@ def test_large_integer_traffic_remains_exact() -> None:
     assert traffic.aggregate_injected_bytes == 14 * elements * 2
 
 
+def test_substitution_formats_extremely_large_bytes_as_exact_hex() -> None:
+    elements = 10**5000
+
+    traffic = p2p(elements=elements, element_bytes=1)
+
+    assert traffic.message_bytes == elements
+    assert f"M={hex(elements)} bytes" in traffic.substitution
+    assert f"logical_message_bytes={hex(elements)} bytes" in traffic.substitution
+
+
 @pytest.mark.parametrize(
     ("field_name", "bad_value"),
     [
         ("primitive", "allgather"),
         ("algorithm", "pairwise"),
+        ("logical_message_bytes", 31),
         ("message_bytes", 33),
         ("padding_bytes", 1),
         ("chunk_bytes", 5),

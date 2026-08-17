@@ -46,6 +46,7 @@ _MESSAGE_SEMANTICS_BY_PRIMITIVE = {
     "alltoall": MessageSemantics.PER_RANK_FULL_OUTGOING_BUFFER,
     "p2p": MessageSemantics.SENDER_PAYLOAD,
 }
+_MAX_SAFE_DECIMAL_DIGITS = 512
 _COLLECTIVE_BOUNDARIES = (
     "Counts payload bytes injected into and received from the network.",
     "Excludes protocol headers, synchronization, retries, topology, overlap, and time.",
@@ -67,6 +68,7 @@ class CollectiveTraffic:
     input_elements: int
     padded_elements: int
     element_bytes: int
+    logical_message_bytes: int
     message_bytes: int
     padding_bytes: int
     chunk_bytes: int
@@ -102,6 +104,7 @@ class CollectiveTraffic:
         _require_int(self.padded_elements, "padded_elements", minimum=0)
         _require_int(self.element_bytes, "element_bytes", minimum=1)
         for field_name in (
+            "logical_message_bytes",
             "message_bytes",
             "padding_bytes",
             "chunk_bytes",
@@ -130,7 +133,9 @@ class CollectiveTraffic:
             algorithm=self.algorithm,
             message_semantics=self.message_semantics,
             ranks=self.ranks,
+            logical_message_bytes=expected["logical_message_bytes"],
             message_bytes=expected["message_bytes"],
+            padding_bytes=expected["padding_bytes"],
             chunk_bytes=expected["chunk_bytes"],
             send_bytes_per_rank=expected["send_bytes_per_rank"],
             aggregate_injected_bytes=expected["aggregate_injected_bytes"],
@@ -286,7 +291,9 @@ def _build_traffic(
         algorithm=algorithm,
         message_semantics=message_semantics,
         ranks=ranks,
+        logical_message_bytes=fields["logical_message_bytes"],
         message_bytes=fields["message_bytes"],
+        padding_bytes=fields["padding_bytes"],
         chunk_bytes=fields["chunk_bytes"],
         send_bytes_per_rank=fields["send_bytes_per_rank"],
         aggregate_injected_bytes=fields["aggregate_injected_bytes"],
@@ -323,6 +330,7 @@ def _expected_fields(
             raise ConfigError("padded_elements must equal input_elements for p2p traffic.")
         message_bytes = input_elements * element_bytes
         return {
+            "logical_message_bytes": message_bytes,
             "message_bytes": message_bytes,
             "padding_bytes": 0,
             "chunk_bytes": message_bytes,
@@ -338,9 +346,10 @@ def _expected_fields(
             raise ConfigError("padded_elements must equal input_elements when ranks is 1.")
         message_bytes = input_elements * element_bytes
         return {
+            "logical_message_bytes": message_bytes,
             "message_bytes": message_bytes,
             "padding_bytes": 0,
-            "chunk_bytes": 0,
+            "chunk_bytes": message_bytes,
             "send_bytes_per_rank": 0,
             "recv_bytes_per_rank": 0,
             "aggregate_injected_bytes": 0,
@@ -354,6 +363,7 @@ def _expected_fields(
             "padded_elements must be the smallest multiple of ranks not below input_elements."
         )
     message_bytes = padded_elements * element_bytes
+    logical_message_bytes = input_elements * element_bytes
     padding_bytes = (padded_elements - input_elements) * element_bytes
     chunk_bytes = message_bytes // ranks
     if primitive == "allreduce":
@@ -366,6 +376,7 @@ def _expected_fields(
         raise ConfigError("primitive is not supported.")
     aggregate = ranks * send_bytes_per_rank
     return {
+        "logical_message_bytes": logical_message_bytes,
         "message_bytes": message_bytes,
         "padding_bytes": padding_bytes,
         "chunk_bytes": chunk_bytes,
@@ -395,7 +406,9 @@ def _audit_text(
     algorithm: Algorithm,
     message_semantics: MessageSemantics,
     ranks: int,
+    logical_message_bytes: int,
     message_bytes: int,
+    padding_bytes: int,
     chunk_bytes: int,
     send_bytes_per_rank: int,
     aggregate_injected_bytes: int,
@@ -403,26 +416,31 @@ def _audit_text(
 ) -> tuple[str, str]:
     if primitive == "allreduce":
         expression = (
-            "send_per_rank = recv_per_rank = 2 * (P - 1) * M / P; "
+            "chunk = M / P; send_per_rank = recv_per_rank = 2 * (P - 1) * M / P; "
             "aggregate = P * send_per_rank; steps = 2 * (P - 1)"
         )
     elif primitive in _ONE_PHASE_PRIMITIVES:
         expression = (
-            "send_per_rank = recv_per_rank = (P - 1) * M / P; "
+            "chunk = M / P; send_per_rank = recv_per_rank = (P - 1) * M / P; "
             "aggregate = P * send_per_rank; steps = P - 1"
         )
     else:
         expression = (
-            "send_per_rank = recv_per_rank = M; aggregate = M; "
+            "chunk = M; send_per_rank = recv_per_rank = M; aggregate = M; "
             "steps = 1 when M > 0 else 0"
         )
     message_definition = _message_definition(primitive, message_semantics)
     formula = f"{algorithm} {primitive}: {message_definition}; {expression}"
+    padded_note = " (after explicit padding)" if primitive != "p2p" else ""
     substitution = (
-        f"message_semantics={message_semantics.value}, P={ranks}, M={message_bytes}, "
-        f"chunk={chunk_bytes}, "
-        f"send_per_rank={send_bytes_per_rank}, aggregate={aggregate_injected_bytes}, "
-        f"steps={steps}"
+        f"message_semantics={message_semantics.value}, P={_format_exact_int(ranks)}, "
+        f"logical_message_bytes={_format_exact_bytes(logical_message_bytes)}, "
+        f"padding_bytes={_format_exact_bytes(padding_bytes)}, "
+        f"M={_format_exact_bytes(message_bytes)}{padded_note}, "
+        f"chunk={_format_exact_bytes(chunk_bytes)}, "
+        f"send_per_rank={_format_exact_bytes(send_bytes_per_rank)}, "
+        f"aggregate={_format_exact_bytes(aggregate_injected_bytes)}, "
+        f"steps={_format_exact_int(steps)}"
     )
     return formula, substitution
 
@@ -433,14 +451,21 @@ def _message_definition(
 ) -> str:
     prefix = f"M[{message_semantics.value}]"
     if primitive == "allreduce":
-        return f"{prefix} = each rank full input/output tensor bytes after padding"
+        return f"{prefix} = each rank full input/output tensor bytes after explicit padding"
     if primitive == "allgather":
-        return f"{prefix} = final gathered output bytes; initial chunk per rank = M / P"
+        return (
+            f"{prefix} = final gathered output bytes after explicit padding; "
+            "initial chunk per rank = M / P"
+        )
     if primitive == "reducescatter":
-        return f"{prefix} = full input tensor bytes; output chunk per rank = M / P"
+        return (
+            f"{prefix} = full input tensor bytes after explicit padding; "
+            "output chunk per rank = M / P"
+        )
     if primitive == "alltoall":
         return (
-            f"{prefix} = each rank full outgoing buffer bytes including local destination; "
+            f"{prefix} = each rank full outgoing buffer bytes after explicit padding, "
+            "including local destination; "
             "local M / P is not injected into the network"
         )
     return f"{prefix} = sender payload bytes"
@@ -469,6 +494,19 @@ def _require_int(value: object, field_name: str, *, minimum: int) -> int:
         qualifier = "non-negative" if minimum == 0 else "positive"
         raise ConfigError(f"{field_name} must be a {qualifier} integer.")
     return value
+
+
+def _format_exact_bytes(value: int) -> str:
+    return f"{_format_exact_int(value)} bytes"
+
+
+def _format_exact_int(value: int) -> str:
+    """Format exactly without relying on unbounded decimal conversion."""
+
+    decimal_digits_upper_bound = value.bit_length() * 30103 // 100000 + 1
+    if decimal_digits_upper_bound <= _MAX_SAFE_DECIMAL_DIGITS:
+        return str(value)
+    return hex(value)
 
 
 def _text_sequence(value: object, field_name: str) -> tuple[str, ...]:
