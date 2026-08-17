@@ -461,6 +461,16 @@ class ParallelEventReport:
             event.group_multiplicity != expected_group_multiplicity for event in events
         ):
             raise ConfigError("event group_multiplicity must match report parallel.")
+        if not self.parallel.collective_padding and any(
+            invocation.traffic.padding_bytes != 0
+            or invocation.traffic.padded_elements
+            != invocation.traffic.input_elements
+            for event in events
+            for invocation in event.invocations
+        ):
+            raise ConfigError(
+                "parallel.collective_padding=false cannot retain padded traffic evidence."
+            )
         if self.dimension == "ep":
             expected_payload_mode = (
                 "tp_sharded"

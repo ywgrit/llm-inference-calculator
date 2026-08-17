@@ -293,6 +293,59 @@ def test_tp_collective_padding_follows_parallel_config() -> None:
         build_tp_events(strict)
 
 
+def test_tp_report_rejects_padded_traffic_when_parallel_disables_padding() -> None:
+    validated = _validated(
+        layers=1,
+        hidden_size=10,
+        workload=WorkloadConfig(batch=1, prompt=1, generate=0),
+        parallel=ParallelConfig(
+            tp=4,
+            kv_head_policy="replicate_to_divisible",
+            collective_padding=True,
+        ),
+    )
+    report = build_tp_events(validated)
+
+    assert any(
+        invocation.traffic.padding_bytes > 0
+        for event in report.events
+        for invocation in event.invocations
+    )
+    with pytest.raises(ConfigError, match="collective_padding.*padded traffic"):
+        replace(
+            report,
+            parallel=replace(report.parallel, collective_padding=False),
+        )
+
+
+def test_whole_bundle_rejects_padded_traffic_with_padding_metadata_forged_false() -> None:
+    from kvcalc.core import build_parallel_events
+
+    validated = _validated(
+        layers=1,
+        hidden_size=10,
+        workload=WorkloadConfig(batch=1, prompt=1, generate=0),
+        parallel=ParallelConfig(
+            tp=4,
+            kv_head_policy="replicate_to_divisible",
+            collective_padding=True,
+        ),
+    )
+    bundle = build_parallel_events(validated)
+    forged_parallel = replace(bundle.parallel, collective_padding=False)
+
+    with pytest.raises(ConfigError, match="collective_padding.*padded traffic"):
+        replace(
+            bundle,
+            tp=replace(bundle.tp, parallel=forged_parallel),
+            pp=replace(bundle.pp, parallel=forged_parallel),
+            ep=replace(bundle.ep, parallel=forged_parallel),
+            cp=replace(bundle.cp, parallel=forged_parallel),
+            pd=replace(bundle.pd, parallel=forged_parallel),
+            parallel=forged_parallel,
+        )
+
+
 def test_tp_one_returns_an_exact_empty_report() -> None:
     report = build_tp_events(
         _validated(

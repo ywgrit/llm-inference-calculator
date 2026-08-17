@@ -189,3 +189,24 @@ def test_ep_report_calls_out_estimate_caveats_and_is_immutable() -> None:
         assert phrase in text
     with pytest.raises(FrozenInstanceError):
         report.pipeline_stage_count = 99
+
+
+def test_ep_report_rejects_padded_traffic_when_parallel_disables_padding() -> None:
+    report = build_ep_events(
+        _validated(
+            workload=WorkloadConfig(batch=3, prompt=1, generate=0),
+            parallel=ParallelConfig(ep=3, collective_padding=True),
+            dense_layers=0,
+        )
+    )
+
+    assert any(
+        invocation.traffic.padding_bytes > 0
+        for event in report.events
+        for invocation in event.invocations
+    )
+    with pytest.raises(ConfigError, match="collective_padding.*padded traffic"):
+        replace(
+            report,
+            parallel=replace(report.parallel, collective_padding=False),
+        )

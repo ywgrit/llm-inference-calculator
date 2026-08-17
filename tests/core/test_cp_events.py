@@ -110,3 +110,17 @@ def test_cp_one_returns_zero_report_with_pipeline_stages() -> None:
 
     assert report.events == ()
     assert report.send_bytes_by_pipeline_stage == (0, 0)
+
+
+def test_cp_allows_zero_padding_evidence_when_parallel_padding_is_enabled() -> None:
+    report = build_cp_events(
+        _validated(parallel=ParallelConfig(cp=2, pp=2, collective_padding=True))
+    )
+
+    assert report.parallel.collective_padding is True
+    assert all(
+        invocation.traffic.padding_bytes == 0
+        and invocation.traffic.padded_elements == invocation.traffic.input_elements
+        for event in report.events
+        for invocation in event.invocations
+    )
