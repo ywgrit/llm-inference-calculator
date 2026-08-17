@@ -13,7 +13,16 @@ import subprocess
 import sys
 
 from kvcalc.core.analyze import AnalysisReport, analyze
-from kvcalc.domain import PDConfig, ParallelConfig, WorkloadConfig
+from kvcalc.domain import (
+    DataType,
+    MLAAttention,
+    ModelConfig,
+    PDConfig,
+    ParallelConfig,
+    StandardAttention,
+    WorkloadConfig,
+)
+from kvcalc.explain import lookup
 from kvcalc.presets import list_presets, load_deployment, load_model
 from kvcalc.render import human_bytes
 
@@ -35,10 +44,15 @@ def build_report(
     nodes: int | None = None,
     pd_source_nodes: tuple[int, ...] | None = None,
     pd_destination_nodes: tuple[int, ...] | None = None,
+    model_config: ModelConfig | None = None,
 ) -> AnalysisReport:
     """Build CLI-equivalent inputs and delegate all formulas to ``analyze``."""
 
-    model = load_model(model_id, overrides={"cache_mode": cache_mode} if cache_mode else None)
+    if model_id == "manual" and model_config is None:
+        raise ValueError("manual model requires validated Web model inputs")
+    model = model_config or load_model(
+        model_id, overrides={"cache_mode": cache_mode} if cache_mode else None
+    )
     deployment = load_deployment(hardware_id, overrides={"nodes": nodes} if nodes else None)
     topology = deployment.topology
     if pd_source_nodes is not None and pd_destination_nodes is not None:
@@ -84,6 +98,12 @@ def _show_steps(st, report: AnalysisReport, prefixes: tuple[str, ...]) -> None:
             st.markdown(f"**中间量**：`{dict(step.intermediates) if hasattr(step.intermediates, 'items') else step.intermediates}`")
             st.markdown(f"**结果**：{_result(step)}")
             st.markdown(f"**工程含义**：{step.engineering_meaning}")
+            st.markdown("**面试追问**：")
+            for follow_up_id in step.follow_up_ids:
+                entry = lookup(follow_up_id)
+                st.write(f"- {entry.follow_up_question} [{entry.id}]")
+                for point in entry.answer_points:
+                    st.write(f"  - {point}")
             st.markdown("**边界**：" + "；".join(str(item) for item in step.boundaries))
             st.markdown("**假设/来源**：" + "；".join((*step.assumptions, *step.provenance)))
 
@@ -103,7 +123,9 @@ def main() -> None:
     with input_tab:
         left, right = st.columns(2)
         with left:
-            model_id = st.selectbox("模型预设", list_presets("models"), index=0)
+            model_id = st.selectbox(
+                "模型", (*list_presets("models"), "manual"), index=0
+            )
             hardware_id = st.selectbox("硬件/部署预设", list_presets("deployments"), index=0)
             batch = st.number_input("Batch", min_value=1, value=1, step=1)
             prompt = st.number_input("Prompt tokens", min_value=1, value=4096, step=1)
@@ -117,8 +139,72 @@ def main() -> None:
             replicas = st.number_input("Replicas", min_value=1, value=1, step=1)
             nodes = st.number_input("Nodes", min_value=1, value=1, step=1)
             cache_mode = None
+            manual_model = None
             if model_id == "deepseek-v3":
                 cache_mode = st.selectbox("DeepSeek MLA Cache mode", ["absorbed", "naive"])
+            elif model_id == "manual":
+                attention_kind = st.selectbox("Attention", ["standard", "mla"])
+                layers = int(st.number_input("Layers", min_value=1, value=32, step=1))
+                hidden_size = int(
+                    st.number_input("Hidden size", min_value=1, value=4096, step=1)
+                )
+                query_heads = int(
+                    st.number_input("Query heads", min_value=1, value=32, step=1)
+                )
+                activation_dtype = DataType(
+                    st.selectbox("Activation dtype", [item.value for item in DataType], index=2)
+                )
+                kv_dtype = DataType(
+                    st.selectbox("KV dtype", [item.value for item in DataType], index=2)
+                )
+                if attention_kind == "standard":
+                    kv_heads = int(
+                        st.number_input("KV heads", min_value=1, value=8, step=1)
+                    )
+                    manual_attention = StandardAttention(query_heads, kv_heads)
+                    manual_head_dim = None
+                else:
+                    kv_lora_rank = int(
+                        st.number_input("KV LoRA rank", min_value=1, value=512, step=1)
+                    )
+                    qk_nope = int(
+                        st.number_input("QK non-RoPE dim", min_value=1, value=128, step=1)
+                    )
+                    qk_rope = int(
+                        st.number_input("QK RoPE dim", min_value=1, value=64, step=1)
+                    )
+                    v_dim = int(st.number_input("V head dim", min_value=1, value=128, step=1))
+                    cache_mode = st.selectbox("MLA cache mode", ["absorbed", "naive"])
+                    manual_attention = MLAAttention(
+                        query_heads, kv_lora_rank, qk_nope, qk_rope, v_dim, cache_mode
+                    )
+                    manual_head_dim = qk_nope + qk_rope
+                try:
+                    manual_model = ModelConfig(
+                        name="manual",
+                        num_layers=layers,
+                        hidden_size=hidden_size,
+                        attention=manual_attention,
+                        head_dim=manual_head_dim,
+                        activation_dtype=activation_dtype,
+                        kv_dtype=kv_dtype,
+                        provenance="Explicit manual Web inputs.",
+                    )
+                except ValueError as error:
+                    st.error(f"手动模型参数无效：{error}")
+
+            enable_pd = st.checkbox("启用 Prefill/Decode KV transfer (PD)")
+            pd_source_nodes = pd_destination_nodes = None
+            if enable_pd:
+                source_text = st.text_input("PD source nodes", value="0")
+                destination_text = st.text_input("PD destination nodes", value="1")
+                try:
+                    pd_source_nodes = tuple(int(value.strip()) for value in source_text.split(","))
+                    pd_destination_nodes = tuple(
+                        int(value.strip()) for value in destination_text.split(",")
+                    )
+                except ValueError:
+                    st.error("PD nodes 必须是逗号分隔的整数。")
 
         report = None
         if st.button("计算", type="primary"):
@@ -127,6 +213,9 @@ def main() -> None:
                     model_id=model_id, hardware_id=hardware_id, batch=int(batch), prompt=int(prompt),
                     generate=int(generate), block_size=int(block_size), tp=int(tp), pp=int(pp), ep=int(ep),
                     cp=int(cp), replicas=int(replicas), cache_mode=cache_mode, nodes=int(nodes),
+                    pd_source_nodes=pd_source_nodes,
+                    pd_destination_nodes=pd_destination_nodes,
+                    model_config=manual_model,
                 )
             except (ValueError, TypeError) as error:
                 st.error(f"输入无法计算：{error}。请检查并行度、节点数及预设是否相容。")

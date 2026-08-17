@@ -89,7 +89,7 @@ def _add_analysis_arguments(parser: argparse.ArgumentParser) -> None:
     model.add_argument("--layers", type=_positive_int, help="manual model layer count")
     model.add_argument("--hidden-size", type=_positive_int, help="manual hidden width")
     model.add_argument("--query-heads", type=_positive_int, help="manual query-head count")
-    model.add_argument("--attention", choices=("standard", "mla"), default="standard")
+    model.add_argument("--attention", choices=("standard", "mla"))
     model.add_argument("--kv-heads", type=_positive_int, help="manual standard-attention KV heads")
     model.add_argument("--head-dim", type=_positive_int, help="optional standard attention head dimension")
     model.add_argument("--kv-lora-rank", type=_positive_int, help="manual MLA KV LoRA rank")
@@ -101,8 +101,8 @@ def _add_analysis_arguments(parser: argparse.ArgumentParser) -> None:
         choices=("absorbed", "naive"),
         help="manual MLA mode or DeepSeek MLA preset override",
     )
-    model.add_argument("--activation-dtype", choices=tuple(item.value for item in DataType), default="bf16")
-    model.add_argument("--kv-dtype", choices=tuple(item.value for item in DataType), default="bf16")
+    model.add_argument("--activation-dtype", choices=tuple(item.value for item in DataType))
+    model.add_argument("--kv-dtype", choices=tuple(item.value for item in DataType))
     model.add_argument("--routed-experts", type=_positive_int)
     model.add_argument("--top-k", type=_positive_int)
     model.add_argument("--dense-layers", type=_nonnegative_int)
@@ -185,9 +185,10 @@ def build_parser() -> argparse.ArgumentParser:
 def _manual_model(args: argparse.Namespace) -> ModelConfig:
     required = ("layers", "hidden_size", "query_heads")
     missing = [f"--{name.replace('_', '-')}" for name in required if getattr(args, name) is None]
-    if args.attention == "standard" and args.kv_heads is None:
+    attention_kind = args.attention or "standard"
+    if attention_kind == "standard" and args.kv_heads is None:
         missing.append("--kv-heads")
-    if args.attention == "mla":
+    if attention_kind == "mla":
         mla_fields = (
             "kv_lora_rank",
             "qk_nope_head_dim",
@@ -199,7 +200,7 @@ def _manual_model(args: argparse.Namespace) -> ModelConfig:
     if missing:
         raise ConfigError(f"--model manual requires {', '.join(missing)}.")
 
-    if args.attention == "standard":
+    if attention_kind == "standard":
         attention = StandardAttention(args.query_heads, args.kv_heads)
         head_dim = args.head_dim
     else:
@@ -230,8 +231,8 @@ def _manual_model(args: argparse.Namespace) -> ModelConfig:
         hidden_size=args.hidden_size,
         attention=attention,
         head_dim=head_dim,
-        activation_dtype=DataType(args.activation_dtype),
-        kv_dtype=DataType(args.kv_dtype),
+        activation_dtype=DataType(args.activation_dtype or "bf16"),
+        kv_dtype=DataType(args.kv_dtype or "bf16"),
         moe=moe,
         provenance="Explicit manual CLI inputs.",
     )
@@ -240,8 +241,90 @@ def _manual_model(args: argparse.Namespace) -> ModelConfig:
 def _model(args: argparse.Namespace) -> ModelConfig:
     if args.model == "manual":
         return _manual_model(args)
-    overrides = {"cache_mode": args.mla_cache_mode} if args.mla_cache_mode is not None else None
-    return load_model(args.model, overrides=overrides)
+    base = load_model(
+        args.model,
+        overrides={"cache_mode": args.mla_cache_mode} if args.mla_cache_mode is not None else None,
+    )
+    requested_kind = args.attention
+    base_kind = "mla" if isinstance(base.attention, MLAAttention) else "standard"
+    attention_kind = requested_kind or base_kind
+    if requested_kind is not None and requested_kind != base_kind:
+        raise ConfigError(
+            "--attention cannot change a preset attention family; use --model manual."
+        )
+
+    if attention_kind == "standard":
+        if any(
+            value is not None
+            for value in (
+                args.kv_lora_rank,
+                args.qk_nope_head_dim,
+                args.qk_rope_head_dim,
+                args.v_head_dim,
+                args.mla_cache_mode,
+            )
+        ):
+            raise ConfigError("MLA overrides require an MLA preset or --model manual.")
+        assert isinstance(base.attention, StandardAttention)
+        attention = StandardAttention(
+            num_query_heads=args.query_heads or base.attention.num_query_heads,
+            num_kv_heads=args.kv_heads or base.attention.num_kv_heads,
+        )
+        head_dim = args.head_dim if args.head_dim is not None else (
+            base.head_dim if args.hidden_size is None and args.query_heads is None else None
+        )
+    else:
+        if args.kv_heads is not None:
+            raise ConfigError("--kv-heads applies only to standard attention.")
+        assert isinstance(base.attention, MLAAttention)
+        attention = MLAAttention(
+            num_query_heads=args.query_heads or base.attention.num_query_heads,
+            kv_lora_rank=args.kv_lora_rank or base.attention.kv_lora_rank,
+            qk_nope_head_dim=args.qk_nope_head_dim or base.attention.qk_nope_head_dim,
+            qk_rope_head_dim=args.qk_rope_head_dim or base.attention.qk_rope_head_dim,
+            v_head_dim=args.v_head_dim or base.attention.v_head_dim,
+            cache_mode=args.mla_cache_mode or base.attention.cache_mode,
+        )
+        head_dim = args.head_dim or (
+            attention.qk_nope_head_dim + attention.qk_rope_head_dim
+        )
+
+    moe_fields = (args.routed_experts, args.top_k, args.dense_layers, args.shared_experts)
+    moe = base.moe
+    if any(value is not None for value in moe_fields):
+        if moe is None and (args.routed_experts is None or args.top_k is None):
+            raise ConfigError(
+                "Adding MoE to a dense preset requires --routed-experts and --top-k."
+            )
+        base_dense_layers = 0 if moe is None else moe.dense_layers
+        base_shared_experts = 0 if moe is None else moe.shared_experts
+        moe = MoEConfig(
+            routed_experts=args.routed_experts or moe.routed_experts,
+            top_k=args.top_k or moe.top_k,
+            dense_layers=(
+                args.dense_layers if args.dense_layers is not None else base_dense_layers
+            ),
+            shared_experts=(
+                args.shared_experts
+                if args.shared_experts is not None
+                else base_shared_experts
+            ),
+        )
+
+    return ModelConfig(
+        name=args.name or base.name,
+        num_layers=args.layers or base.num_layers,
+        hidden_size=args.hidden_size or base.hidden_size,
+        attention=attention,
+        activation_dtype=(
+            DataType(args.activation_dtype) if args.activation_dtype else base.activation_dtype
+        ),
+        kv_dtype=DataType(args.kv_dtype) if args.kv_dtype else base.kv_dtype,
+        head_dim=head_dim,
+        moe=moe,
+        preset_revision=base.preset_revision,
+        provenance=base.provenance,
+    )
 
 
 def _deployment(args: argparse.Namespace) -> tuple[ResolvedDeployment, object]:

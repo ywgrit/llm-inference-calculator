@@ -49,6 +49,31 @@ def test_kv_llama_golden_is_explicit(capsys) -> None:
     assert "1073741824 bytes (1 GiB)" in output
 
 
+def test_explicit_preset_model_overrides_are_applied(capsys) -> None:
+    output = _run(
+        capsys,
+        [
+            "kv",
+            "--model",
+            "llama-3.1-8b",
+            "--kv-dtype",
+            "fp8",
+            "--layers",
+            "16",
+            "--batch",
+            "1",
+            "--prompt",
+            "1",
+            "--format",
+            "json",
+        ],
+    )
+    decoded = json.loads(output)
+    assert decoded["inputs"]["model"]["kv_dtype"] == "fp8"
+    assert decoded["inputs"]["model"]["num_layers"] == 16
+    assert decoded["steps"][0]["metric"]["value"] == 32768
+
+
 def test_manual_standard_and_mla_models(capsys) -> None:
     standard = _run(
         capsys,
@@ -106,4 +131,3 @@ def test_invalid_inputs_exit_two_with_actionable_message(capsys, argv: list[str]
         main(argv)
     assert raised.value.code == 2
     assert message in capsys.readouterr().err
-
