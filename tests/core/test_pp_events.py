@@ -177,3 +177,20 @@ def test_pp_event_rejects_boundary_that_contradicts_stage_metadata() -> None:
 
     with pytest.raises(ConfigError, match="boundary.*source_stage.*destination_stage"):
         replace(event, boundary="stage_9_to_10")
+
+
+def test_pp_report_requires_one_launch_per_boundary_invocation() -> None:
+    report = build_pp_events(
+        _validated(
+            workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+            parallel=ParallelConfig(tp=2, pp=2),
+        )
+    )
+    event = report.events[0]
+    forged = replace(
+        event,
+        invocations=(replace(event.invocations[0], repeat_count=2),),
+    )
+
+    with pytest.raises(ConfigError, match="PP invocation repeat_count.*one"):
+        replace(report, events=(forged, *report.events[1:]))

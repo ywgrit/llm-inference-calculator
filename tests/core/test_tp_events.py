@@ -503,3 +503,65 @@ def test_report_rejects_non_positive_pipeline_stage_count() -> None:
 
     with pytest.raises(ConfigError, match="pipeline_stage_count.*positive"):
         replace(report, pipeline_stage_count=0)
+
+
+def test_tp_report_binds_explicit_pipeline_layers_and_stage_repeats() -> None:
+    report = build_tp_events(
+        _validated(
+            layers=4,
+            workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+            parallel=ParallelConfig(
+                tp=2,
+                pp=2,
+                pp_layer_allocation=(1, 3),
+            ),
+        )
+    )
+    assert report.pipeline_layers == (1, 3)
+
+    with pytest.raises(ConfigError, match="pipeline_layers.*parallel"):
+        replace(
+            report,
+            parallel=replace(report.parallel, pp_layer_allocation=(2, 2)),
+        )
+    with pytest.raises(ConfigError, match="pipeline_layers.*positive"):
+        replace(report, pipeline_layers=(0, 4))
+
+    event = next(event for event in report.events if event.pipeline_stage == 0)
+    forged_invocation = replace(event.invocations[0], repeat_count=2)
+    forged_event = replace(
+        event,
+        invocations=(forged_invocation, *event.invocations[1:]),
+    )
+    with pytest.raises(ConfigError, match="TP invocation repeat_count.*pipeline_layers"):
+        replace(
+            report,
+            events=tuple(forged_event if item is event else item for item in report.events),
+        )
+
+
+def test_whole_bundle_rejects_explicit_pipeline_allocation_forge() -> None:
+    from kvcalc.core import build_parallel_events
+
+    validated = _validated(
+        layers=4,
+        workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+        parallel=ParallelConfig(
+            tp=2,
+            pp=2,
+            pp_layer_allocation=(1, 3),
+        ),
+    )
+    bundle = build_parallel_events(validated)
+    forged_parallel = replace(bundle.parallel, pp_layer_allocation=(2, 2))
+
+    with pytest.raises(ConfigError, match="pipeline_layers.*parallel"):
+        replace(
+            bundle,
+            tp=replace(bundle.tp, parallel=forged_parallel),
+            pp=replace(bundle.pp, parallel=forged_parallel),
+            ep=replace(bundle.ep, parallel=forged_parallel),
+            cp=replace(bundle.cp, parallel=forged_parallel),
+            pd=replace(bundle.pd, parallel=forged_parallel),
+            parallel=forged_parallel,
+        )

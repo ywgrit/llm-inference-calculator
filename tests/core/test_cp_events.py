@@ -1,3 +1,4 @@
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -124,3 +125,29 @@ def test_cp_allows_zero_padding_evidence_when_parallel_padding_is_enabled() -> N
         for event in report.events
         for invocation in event.invocations
     )
+
+
+def test_cp_report_binds_stage_layer_repeat_counts() -> None:
+    report = build_cp_events(
+        _validated(
+            parallel=ParallelConfig(
+                cp=2,
+                pp=2,
+                pp_layer_allocation=(1, 3),
+            )
+        )
+    )
+    assert report.pipeline_layers == (1, 3)
+    event = next(event for event in report.events if event.pipeline_stage == 0)
+    forged_event = replace(
+        event,
+        invocations=(
+            replace(event.invocations[0], repeat_count=2),
+            *event.invocations[1:],
+        ),
+    )
+    with pytest.raises(ConfigError, match="CP invocation repeat_count.*pipeline_layers"):
+        replace(
+            report,
+            events=tuple(forged_event if item is event else item for item in report.events),
+        )

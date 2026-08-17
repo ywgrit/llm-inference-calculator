@@ -401,6 +401,7 @@ class ParallelEventReport:
     assumptions: tuple[str, ...] | Sequence[str]
     boundaries: tuple[str, ...] | Sequence[str]
     pipeline_stage_count: int
+    pipeline_layers: tuple[int, ...] | Sequence[int]
     parallel: ParallelConfig
     formula: str = field(init=False)
     substitution: str = field(init=False)
@@ -412,6 +413,25 @@ class ParallelEventReport:
         if not isinstance(self.parallel, ParallelConfig):
             raise ConfigError("parallel must be a ParallelConfig.")
         _require_int(self.pipeline_stage_count, "pipeline_stage_count", minimum=1)
+        if isinstance(self.pipeline_layers, (str, bytes)) or not isinstance(
+            self.pipeline_layers, Sequence
+        ):
+            raise ConfigError("pipeline_layers must be a sequence.")
+        pipeline_layers = tuple(self.pipeline_layers)
+        if len(pipeline_layers) != self.parallel.pp:
+            raise ConfigError("pipeline_layers must contain exactly parallel.pp entries.")
+        for layer_count in pipeline_layers:
+            _require_int(layer_count, "pipeline_layers", minimum=1)
+        try:
+            expected_pipeline_layers = pipeline_layer_allocation(
+                sum(pipeline_layers),
+                self.parallel,
+            )
+        except ConfigError as error:
+            raise ConfigError("pipeline_layers must match report parallel allocation.") from error
+        if pipeline_layers != expected_pipeline_layers:
+            raise ConfigError("pipeline_layers must match report parallel allocation.")
+        object.__setattr__(self, "pipeline_layers", pipeline_layers)
         if isinstance(self.events, (str, bytes)) or not isinstance(self.events, Sequence):
             raise ConfigError("events must be a sequence.")
         events = tuple(self.events)
@@ -438,6 +458,8 @@ class ParallelEventReport:
                     )
         if self.pipeline_stage_count != self.parallel.pp:
             raise ConfigError("pipeline_stage_count must equal parallel.pp.")
+        if self.pipeline_stage_count != len(pipeline_layers):
+            raise ConfigError("pipeline_stage_count must equal len(pipeline_layers).")
         expected_group_size = {
             "tp": self.parallel.tp,
             "pp": 2,
@@ -471,7 +493,39 @@ class ParallelEventReport:
             raise ConfigError(
                 "parallel.collective_padding=false cannot retain padded traffic evidence."
             )
+        if self.dimension in ("tp", "cp") and any(
+            invocation.repeat_count != pipeline_layers[event.pipeline_stage]
+            for event in events
+            for invocation in event.invocations
+            if event.pipeline_stage is not None
+        ):
+            raise ConfigError(
+                f"{self.dimension.upper()} invocation repeat_count must match pipeline_layers."
+            )
+        if self.dimension == "pp" and any(
+            invocation.repeat_count != 1
+            for event in events
+            for invocation in event.invocations
+        ):
+            raise ConfigError("PP invocation repeat_count must be one per boundary.")
         if self.dimension == "ep":
+            repeats_by_stage: dict[int, set[int]] = {}
+            for event in events:
+                assert event.pipeline_stage is not None
+                stage_repeats = repeats_by_stage.setdefault(event.pipeline_stage, set())
+                stage_repeats.update(
+                    invocation.repeat_count for invocation in event.invocations
+                )
+            if any(len(repeats) > 1 for repeats in repeats_by_stage.values()):
+                raise ConfigError(
+                    "EP repeat_count must be consistent within the same pipeline stage."
+                )
+            if any(
+                next(iter(repeats)) > pipeline_layers[stage]
+                for stage, repeats in repeats_by_stage.items()
+                if repeats
+            ):
+                raise ConfigError("EP repeat_count must not exceed pipeline_layers.")
             expected_payload_mode = (
                 "tp_sharded"
                 if self.parallel.ep_payload_sharded_by_tp
@@ -519,6 +573,7 @@ class ParallelEventReport:
             f"{_format_exact_int_tuple(self.send_bytes_by_pipeline_stage)}, "
             "recv_bytes_by_pipeline_stage="
             f"{_format_exact_int_tuple(self.recv_bytes_by_pipeline_stage)}, "
+            f"pipeline_layers={_format_exact_int_tuple(self.pipeline_layers)}, "
             f"worst_stage_send={_format_exact_bytes(self.send_bytes_per_rank)}, "
             f"worst_stage_recv={_format_exact_bytes(self.recv_bytes_per_rank)}, "
             "one_group_aggregate="
@@ -864,6 +919,11 @@ class ParallelEventBundle:
         stage_counts = {report.pipeline_stage_count for _dimension, report in expected}
         if stage_counts != {self.parallel.pp}:
             raise ConfigError("bundle reports must use one matching pipeline_stage_count.")
+        pipeline_layer_vectors = {
+            report.pipeline_layers for _dimension, report in expected
+        }
+        if len(pipeline_layer_vectors) != 1:
+            raise ConfigError("bundle reports must use matching pipeline_layers.")
         for dimension, report in expected:
             if report.parallel != self.parallel:
                 raise ConfigError(
@@ -900,6 +960,7 @@ def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
             assumptions,
             boundaries,
             pipeline_stage_count=parallel.pp,
+            pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
         )
     return _build_tp_report(
@@ -942,6 +1003,7 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
             assumptions,
             boundaries,
             pipeline_stage_count=parallel.pp,
+            pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
         )
 
@@ -991,6 +1053,7 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         assumptions,
         boundaries,
         pipeline_stage_count=parallel.pp,
+        pipeline_layers=validated.pipeline_layers,
         parallel=parallel,
     )
 
@@ -1017,6 +1080,7 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
             assumptions,
             boundaries,
             pipeline_stage_count=parallel.pp,
+            pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
         )
     moe = validated.model.moe
@@ -1087,6 +1151,7 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         assumptions,
         boundaries,
         pipeline_stage_count=parallel.pp,
+        pipeline_layers=validated.pipeline_layers,
         parallel=parallel,
     )
 
@@ -1119,6 +1184,7 @@ def build_cp_events(
             assumptions,
             boundaries,
             pipeline_stage_count=parallel.pp,
+            pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
         )
 
@@ -1163,6 +1229,7 @@ def build_cp_events(
         assumptions,
         boundaries,
         pipeline_stage_count=parallel.pp,
+        pipeline_layers=validated.pipeline_layers,
         parallel=parallel,
     )
 
@@ -1349,6 +1416,7 @@ def tp_events_for_uniform_decode(
             assumptions,
             boundaries,
             pipeline_stage_count=1,
+            pipeline_layers=(layers,),
             parallel=example_parallel,
         )
     workload_invocations = tuple(
@@ -1440,6 +1508,7 @@ def _build_tp_report(
         assumptions,
         boundaries,
         pipeline_stage_count=len(stage_layers),
+        pipeline_layers=stage_layers,
         parallel=parallel,
     )
 

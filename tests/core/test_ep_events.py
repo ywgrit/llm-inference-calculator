@@ -210,3 +210,41 @@ def test_ep_report_rejects_padded_traffic_when_parallel_disables_padding() -> No
             report,
             parallel=replace(report.parallel, collective_padding=False),
         )
+
+
+def test_ep_stage_moe_repeats_are_consistent_and_bounded_by_pipeline_layers() -> None:
+    report = build_ep_events(_validated(dense_layers=2))
+    assert report.pipeline_layers == (3, 3)
+    stage_zero = [event for event in report.events if event.pipeline_stage == 0]
+    assert stage_zero
+
+    inconsistent = replace(
+        stage_zero[0],
+        invocations=(
+            replace(stage_zero[0].invocations[0], repeat_count=2),
+            *stage_zero[0].invocations[1:],
+        ),
+    )
+    with pytest.raises(ConfigError, match="EP repeat_count.*same pipeline stage"):
+        replace(
+            report,
+            events=tuple(
+                inconsistent if event is stage_zero[0] else event
+                for event in report.events
+            ),
+        )
+
+    excessive_events = tuple(
+        replace(
+            event,
+            invocations=tuple(
+                replace(invocation, repeat_count=4)
+                for invocation in event.invocations
+            ),
+        )
+        if event.pipeline_stage == 0
+        else event
+        for event in report.events
+    )
+    with pytest.raises(ConfigError, match="EP repeat_count.*pipeline_layers"):
+        replace(report, events=excessive_events)
