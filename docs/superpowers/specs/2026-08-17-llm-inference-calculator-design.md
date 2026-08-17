@@ -66,7 +66,7 @@ kvcalc kv --model llama-3.1-8b --batch 32 --prompt 8192 --generate 1024 --tp 8
 kvcalc comm --model qwen2.5-72b --batch 16 --prompt 4096 --generate 256 \
   --tp 8 --pp 2 --nodes 2 --gpus-per-node 8 --hardware h100-sxm-ndr400
 kvcalc analyze --model deepseek-v3 --batch 8 --prompt 32768 --generate 512 \
-  --tp 8 --ep 8 --nodes 2 --gpus-per-node 8 --format markdown
+  --tp 1 --ep 8 --replicas 2 --nodes 2 --gpus-per-node 8 --format markdown
 ```
 
 `analyze` produces the combined interview-oriented report. `kv` and `comm` produce focused reports. `--format` supports `table`, `json`, and `markdown`; JSON preserves numeric byte counts and result classifications for scripting.
@@ -130,7 +130,7 @@ MLA fields:
 - `qk_nope_head_dim`;
 - `v_head_dim`;
 - cache mode: `absorbed` or `naive`;
-- TP cache policy: `replicated` by default, or an explicitly selected hypothetical `sharded` policy.
+- TP cache behavior derived from cache mode: absorbed is replicated; naive is query-head sharded.
 
 MoE fields:
 
@@ -144,11 +144,20 @@ MoE fields:
 - batch size;
 - prompt tokens per request;
 - generated tokens per request;
-- optional explicit sequence-length list, which takes precedence over uniform batch inputs;
+- optional per-request prompt-length list and generation-length list, which take precedence over uniform batch inputs;
+- optional explicit decode active-batch trace, which takes precedence over the trace derived from generation lengths;
+- cache observation point: `returned_outputs` or `continuation_ready`;
 - PagedAttention block size;
-- optional KV-cache budget.
+- optional per-GPU KV-cache budget in bytes.
 
-Uniform generation assumes all requests remain active for the requested generation length. An explicit length list is required to model early completion exactly.
+Uniform generation assumes all requests remain active for the requested generation length. Per-request generation lengths derive the exact active-batch count at each decode invocation. An explicit active-batch trace is available for schedulers whose admission/retirement behavior cannot be represented by fixed per-request lengths.
+
+The observation point removes a common off-by-one ambiguity:
+
+- `returned_outputs` means the server has returned exactly `G` generated tokens and has not run the final returned token through another forward pass. Populated cache contains `prompt + max(G - 1, 0)` tokens, and there are `max(G - 1, 0)` decode invocations after prefill.
+- `continuation_ready` means the final returned token has also been forwarded so logits for the next token are ready. Populated cache contains `prompt + G` tokens, and there are `G` decode invocations after prefill.
+
+The report also shows reservation capacity for `prompt + G` separately from populated cache. The default observation point is `returned_outputs`.
 
 ### Parallel configuration
 
@@ -159,6 +168,14 @@ Uniform generation assumes all requests remain active for the requested generati
 - PP layer allocation: balanced by default or an explicit list;
 - PD transfer enabled/disabled and payload mode (`effective` or `allocated`).
 
+The first release supports one canonical orthogonal layout. TP, PP, EP, and CP degrees multiply; shared TP/EP rank groups are not inferred. The required GPU count is:
+
+```text
+GPUs = replicas * PP * CP * EP * TP
+```
+
+This restriction is printed in every combined-parallel report. A deployment that deliberately reuses the same ranks for multiple axes must be represented by a future named layout profile, not by silently overlapping degrees.
+
 ### Topology and estimator configuration
 
 - node count and GPUs per node;
@@ -167,12 +184,22 @@ Uniform generation assumes all requests remain active for the requested generati
 - bandwidth efficiency in `(0, 1]`, displayed in every estimate;
 - startup latency per collective step;
 - collective algorithm, initially `ring` for AllReduce/AllGather/ReduceScatter and `pairwise` for uniform AllToAll.
+- strict collective chunking by tensor elements, with optional explicit padding;
+- for PD mode, separate ordered prefill-node and decode-node lists.
 
 Advertised bidirectional bandwidth is retained as preset metadata, but time formulas consume explicitly normalized one-direction bandwidth.
 
+### Canonical rank lattice and workload ownership
+
+Each rank has coordinates `(replica, pp, cp, ep, tp)`. Linear rank order is row-major with TP varying fastest, followed by EP, CP, PP, and replica. A parallel group varies exactly one coordinate and fixes the other coordinates. Adjacent PP stages connect ranks with matching `(replica, cp, ep, tp)` coordinates.
+
+Workload input is per replica. Requests are partitioned across the EP coordinate, sequence tokens are partitioned across CP, layers are partitioned across PP, and standard KV heads are partitioned across TP. Strict mode requires the relevant request, sequence, layer, and head counts to divide their partition axes; an explicit uneven list is required where supported. The cluster total multiplies one-replica results by `replicas`.
+
+EP therefore does not replicate the same request's KV in the canonical layout: each EP source rank owns a disjoint request subset for dense/attention work and exchanges token activations only at MoE layers. CP does not replicate the sequence cache: each CP rank owns a disjoint sequence chunk. PP and strict TP likewise own disjoint layers and KV heads. MLA's absorbed latent is replicated across TP; naive MLA is sharded across query heads.
+
 ## 7. KV-cache Formulas
 
-Let `T` be the sum of live cached tokens across requests, `L` the number of layers, and `b` the KV dtype size in bytes.
+Let `T` be the sum of live populated cached tokens at the selected observation point, `L` the number of layers, and `b` the KV dtype size in bytes. The report always prints both populated-token count and reservation-token count, so a result never hides whether the final generated output token has entered the cache.
 
 ### Standard MHA/GQA/MQA
 
@@ -205,7 +232,7 @@ These are separate named modes. The program never presents the absorbed formula 
 
 ### Paged allocation
 
-For request lengths `s_i` and block size `B`:
+For per-rank request-shard lengths `s_i` and block size `B`:
 
 ```text
 allocated_tokens = sum(ceil(s_i / B) * B)
@@ -213,9 +240,9 @@ wasted_tokens    = allocated_tokens - sum(s_i)
 physical_bytes   = allocated_tokens * bytes_per_token_for_selected_layout
 ```
 
-Block-table metadata, allocator alignment, prefix sharing, speculative branches, and copy-on-write pages are excluded unless a future explicit model is added.
+Block allocation is applied after EP request partitioning and CP sequence partitioning because each rank owns its own page table. Block-table metadata, allocator alignment, prefix sharing, speculative branches, and copy-on-write pages are excluded unless a future explicit model is added.
 
-### TP and PP placement
+### TP, PP, EP, and CP placement
 
 For standard attention under strict TP sharding, `H_kv` must be divisible by TP and local KV heads equal `H_kv / TP`. Under `replicate_to_divisible`:
 
@@ -227,9 +254,23 @@ replicated_heads = physical_cluster_heads - H_kv
 
 This policy is labeled as a layout assumption because frameworks differ or may reject the configuration.
 
-MLA absorbed cache is replicated across TP by default, matching the official DeepSeek reference inference buffers. A sharded result is emitted only when explicitly selected.
+MLA absorbed cache is replicated across every TP rank, matching the official DeepSeek reference inference buffers whose cached latent and positional buffers have no local-head dimension. The first release does not advertise hypothetical absorbed-latent sharding.
+
+MLA naive cache follows the official reference's local query-head layout. Strict TP requires `H_q` to divide TP and uses:
+
+```text
+local_query_heads = H_q / TP
+local_naive_MLA_bytes = local_tokens * local_layers
+                      * local_query_heads * (D_qk + D_v) * b
+```
+
+The aggregate across TP equals the unsharded naive logical cache.
 
 PP assigns layers to stages. Balanced allocation gives each stage `floor(L / PP)` layers and assigns one additional layer to the first `L mod PP` stages. Per-rank cache uses its local-layer count; the cluster total sums all stages and replicas.
+
+EP partitions requests in the canonical layout. Uniform strict mode requires batch size to divide EP; explicit request lists are partitioned deterministically by contiguous request ranges. CP partitions each request's sequence tokens. Strict mode requires each relevant sequence length to divide CP. Per-rank effective cache uses its local request and sequence shard; physical paging rounds each local shard independently. Neither EP nor CP changes one-replica logical KV bytes, but they can change physical paging waste.
+
+The optional KV budget is always a budget per GPU after model/runtime memory has already been reserved by the user. The calculator compares it with every rank's physical paged KV bytes, reports the worst rank, per-rank headroom, and an all-ranks fit result. For a uniform workload it also computes maximum fitting batch by monotonic integer search in EP-sized increments, rerunning the exact placement and paging calculation at each candidate. It does not reinterpret this value as cluster or total GPU memory.
 
 ## 8. Collective Traffic Conventions
 
@@ -253,15 +294,23 @@ For group size `P > 1` and full logical tensor size `M`:
 
 For AllGather, `M` is the final gathered output size. For ReduceScatter, `M` is the full input size. For AllToAll, `M` is each rank's total outgoing buffer including its local destination; the local `M/P` does not traverse a link. `P = 1` produces zero communication.
 
-The program does not add send and receive values together and call that “network volume.” Both are displayed so an interviewer can choose the desired convention.
+The formulas require equal chunks by tensor elements, not by arbitrary bytes. Each event therefore stores `element_count` and `element_size_bytes`. In default strict mode, the dimension being chunked must be divisible by `P`. If explicit padding is enabled, the program rounds the element count up to the next multiple of `P`, calculates traffic from the padded element count, and reports padding elements and bytes as a separate `EXACT` metric. It never represents `M/P` as a fractional byte or silently drops a remainder.
+
+The program does not add send and receive values together and call that “network volume.” Both are displayed so an interviewer can choose the desired convention. Traffic is `EXACT` only with respect to the explicitly selected algorithm and padding policy, not with respect to an unknown runtime algorithm.
 
 ## 9. Inference Communication Events
 
-Communication is generated separately for prefill and decode. Prefill activation elements equal `batch * prompt_tokens * hidden_size`. Uniform decode activation elements equal `batch * generated_tokens * hidden_size` across all decode iterations; an explicit active-length trace is used when provided.
+Communication is generated separately for prefill and decode. Every `CommunicationEvent` contains a payload element count for one invocation and an invocation series; traffic is calculated per invocation and then summed. Startup latency is multiplied by invocation count and is never calculated from one artificially concatenated decode tensor.
+
+Events are generated from rank-lattice groups and their locally owned workload, not from the global workload copied into every group. Identical event families may be coalesced with a `group_multiplicity`; per-rank values remain unchanged and cluster aggregate traffic is multiplied by that multiplicity. Reports show both one-group and cluster totals.
+
+Prefill contains one invocation per microbatch. With one microbatch, activation elements are `sum(prompt_lengths) * hidden_size`. Splitting into microbatches preserves total payload elements but increases invocation count.
+
+Decode contains one invocation per autoregressive forward step. For uniform generation and the default `returned_outputs` observation point, there are `max(generated_tokens - 1, 0)` invocations, each with `batch * hidden_size` activation elements. Per-request generation lengths derive each invocation's active batch. `continuation_ready` adds the final invocation. An explicit active-batch trace overrides both derivations and its length defines the invocation count.
 
 ### Tensor parallelism
 
-The `allreduce` profile emits two activation AllReduce events per transformer layer: attention output and MLP/MoE output. Each event's logical tensor is:
+The `allreduce` profile emits two activation AllReduce event families per transformer layer: attention output and MLP/MoE output. Each invocation's logical tensor is:
 
 ```text
 active_tokens * hidden_size * activation_dtype_bytes
@@ -277,17 +326,17 @@ Each adjacent stage boundary emits one P2P activation transfer per TP lane. The 
 active_tokens * hidden_size * activation_dtype_bytes
 ```
 
-There are `PP - 1` boundaries. Chunking/microbatching preserves payload bytes but changes message count and startup latency; the first release accepts an optional microbatch count for latency modeling.
+There are `PP - 1` boundaries for every matching `(replica, cp, ep, tp)` lane. Chunking/microbatching preserves payload bytes but changes invocation count and startup latency.
 
 ### Expert parallelism
 
-Each MoE layer emits one dispatch AllToAll and one combine AllToAll. The logical dispatched activation payload before local-peer exclusion is:
+Each MoE layer emits one dispatch AllToAll and one combine AllToAll per prefill/decode invocation. The logical dispatched activation payload before local-peer exclusion is:
 
 ```text
 active_tokens * top_k * hidden_size * activation_dtype_bytes
 ```
 
-When hidden activations are TP-sharded, an explicit `ep_payload_sharded_by_tp` option divides the hidden dimension; the default is false. Uniform routing is an estimation assumption. Router metadata, padding to expert capacity, token drops, DeepEP low-latency formats, and load imbalance are listed as excluded overheads.
+When hidden activations are TP-sharded, an explicit `ep_payload_sharded_by_tp` option divides the hidden dimension; the default is false. The uniform pairwise model requires every EP source rank to own the same active-token count on every invocation. Uniform workloads satisfy this when batch divides EP. Explicit prompt/generation lists are validated after contiguous EP assignment; prefill token sums and every decode active count must match across EP ranks or analysis fails with an explanation that per-rank routing is unsupported. Uniform expert routing is still an estimation assumption. Router metadata, padding to expert capacity, token drops, DeepEP low-latency formats, and load imbalance are listed as excluded overheads.
 
 ### Context parallelism
 
@@ -297,30 +346,52 @@ The first release models prefill ring KV exchange. Each rank owns `1/CP` of the 
 per_rank_send = (CP - 1) * local_layer_KV_block_bytes
 ```
 
-The cache layout determines the KV block size, so GQA/MQA/MLA effects remain visible. Decode CP is not assumed and is reported as unsupported unless an explicit future profile is selected.
+The cache layout determines the KV block size, so GQA/MQA/MLA effects remain visible. The first release rejects `CP > 1` when any decode invocation is requested. Decode-query ownership and decode CP exchange are not inferred; CP analysis is prefill-only until a named decode implementation profile is added.
 
 ### Prefill/decode disaggregation
 
-PD transfer sends the prompt's KV cache once from prefill workers to decode workers. Effective mode transfers occupied KV elements; allocated mode transfers whole cache blocks. The first release requires matching cache dtype and TP layout on both sides. Resharding, compression, RDMA registration, metadata, and overlap are boundaries rather than hidden constants.
+PD transfer sends the prompt's KV cache once from prefill workers to decode workers. Effective mode transfers occupied KV elements; allocated mode transfers whole cache blocks.
+
+PD mode contains two separately placed but identically shaped rank lattices. The user supplies ordered prefill-node and decode-node lists. Ranks are placed contiguously over each list using the canonical `(pp, cp, ep, tp)` order. The first release requires equal TP/PP/EP/CP degrees, cache dtype, cache mode, paging layout, and layer assignment on both sides. Corresponding logical shard coordinates communicate one-to-one, producing one P2P event per non-empty shard. Link scope follows the source and destination node of that pair.
+
+Prefill and decode node lists may not overlap in strict disaggregated mode and must provide enough GPU slots for their respective lattices. Total PD payload sums all shard sends and therefore equals the selected effective or allocated physical cache across one prefill replica, including any explicitly reported MLA TP replication or page padding. Resharding, multicast deduplication, compression, RDMA registration, metadata, and overlap are boundaries rather than hidden constants.
 
 ## 10. Two-level Topology Model
 
-Ranks are placed contiguously within nodes. A group that fits inside one node uses the intra-node link. A group spanning nodes uses the selected cross-node algorithm and reports both traffic classes.
+Linear ranks are placed contiguously within nodes according to the canonical rank lattice. A group that fits inside one node uses the intra-node link. A group spanning nodes uses the selected cross-node algorithm and reports both traffic classes.
 
-For a flat ring with `P` ranks across `N` equally populated participating nodes, each ring step has `N` inter-node edges and `P-N` intra-node edges. The aggregate ring traffic is split by those edge counts while total injected bytes remains equal to the collective formula.
+For a single-channel flat ring, the directed edge is fixed from rank `i` to `(i + 1) mod P` during every step. With `P` ranks across `N` equally populated participating nodes, there are `N` inter-node edges and `P-N` intra-node edges per step. Aggregate ring traffic is split exactly by those edge counts while total injected bytes remains equal to the collective formula.
 
-For uniform AllToAll with `G` participating ranks per node, each rank's remote fraction is `(P-G)/(P-1)` and local fraction is `(G-1)/(P-1)`. Uneven groups fail validation in the first release rather than silently approximating.
+Every rank sends one equal chunk in every algorithm step. A rank's outgoing edge therefore carries its full per-rank send volume over either the intra-node or inter-node link class. The event critical path is the maximum rank path:
 
-P2P placement follows actual source/destination stage ranks. The report prints whether each boundary is intra- or inter-node.
+```text
+rank_time = steps * outgoing_link_latency
+          + per_rank_send_bytes / outgoing_link_one_direction_bandwidth
 
-The time model reports:
+event_time = max(rank_time over participating ranks)
+```
+
+Receive-side edges are checked as well; the event uses the slower of the maximum outgoing and incoming paths. Consequently, any inter-node edge normally makes the slowest flat-ring rank use the inter-node bandwidth for its full ring volume. This is intentionally a single-ring model. Multiple NCCL channels/rings, rail striping, and link contention are not inferred.
+
+For uniform pairwise AllToAll with `G` participating ranks per node, each rank's remote fraction is `(P-G)/(P-1)` and local fraction is `(G-1)/(P-1)`. Pairwise steps are sequential in the selected algorithm, so the no-contention per-rank lower bound is:
+
+```text
+alltoall_time = local_steps * intra_latency
+              + remote_steps * inter_latency
+              + local_bytes / intra_bandwidth
+              + remote_bytes / inter_bandwidth
+```
+
+All ranks are symmetric under the required equal placement. Uneven groups fail validation in the first release rather than silently approximating. Shared-NIC oversubscription and concurrent flows are excluded and stated.
+
+P2P placement follows actual source/destination stage or PD ranks. Its critical path uses the link class of that pair. The time model reports:
 
 ```text
 bandwidth_lower_bound = critical_path_bytes / nominal_one_direction_bandwidth
 estimated_time = steps * startup_latency + critical_path_bytes / (bandwidth * efficiency)
 ```
 
-For mixed-link events, the estimator reports intra- and inter-node components and uses the larger exposed component as the non-overlapped estimate. It also prints that NCCL scheduling, rail count, contention, GPUDirect RDMA, and communication/computation overlap require measurement.
+`critical_path_bytes` and composition are supplied by the selected algorithm rules above, not inferred from aggregate byte fractions. The estimator prints that NCCL scheduling, channel count, rail count, contention, GPUDirect RDMA, and communication/computation overlap require measurement.
 
 ## 11. Explainable Report Model
 
@@ -378,12 +449,19 @@ Validation rejects, with actionable messages:
 - hidden size not divisible by query heads when head dimension is inferred;
 - invalid strict KV-head/TP divisibility;
 - PP degree greater than layer count unless an explicit empty-stage policy is added;
-- parallel group sizes larger than available GPUs;
+- `replicas * PP * CP * EP * TP` larger than available GPU slots;
+- uniform batch size not divisible by EP in strict canonical layout;
+- request sequence lengths not divisible by CP in strict canonical layout;
 - EP selected for a dense model;
-- CP sequence length not divisible by CP in strict mode;
+- unequal locally owned prefill or decode active-token counts across EP ranks;
+- any decode invocation combined with `CP > 1`;
 - missing MLA fields or mixed standard/MLA fields;
+- MLA naive `num_attention_heads` not divisible by TP;
 - efficiencies outside `(0, 1]`;
-- unsupported uneven cross-node group placement.
+- collective chunk elements not divisible by group size when padding is disabled;
+- unsupported uneven cross-node group placement;
+- inconsistent per-request prompt/generation lists or active-batch traces;
+- PD node lists that overlap, lack slots, or describe different source/destination lattice shapes.
 
 No fallback changes a parallel degree, layout, dtype, or algorithm. CLI errors identify the field and suggest a valid alternative. Streamlit disables analysis until the same domain validation succeeds.
 
@@ -405,9 +483,16 @@ Tests use `pytest` and follow test-first development.
 - MQA/GQA/MHA ratios follow KV-head ratios when other fields match.
 - FP8/INT8 cache occupies half of BF16/FP16 for the same element layout.
 - Ring collective traffic is zero at group size one and matches closed-form totals otherwise.
+- Strict collectives reject non-divisible element counts; padded collectives report exact padding and integer traffic.
 - Aggregate PP layer cache equals the unpartitioned logical cache before replication.
+- EP and CP partitioning preserve logical KV totals while paging each local shard independently.
+- Absorbed MLA replication multiplies physical TP cache while naive MLA head sharding preserves its logical TP total.
 - Physical paged cache is never smaller than effective cache.
+- Per-GPU budget fit is determined by the worst physical rank, including uneven PP layer allocation and paging.
 - Increasing efficiency never increases estimated communication time.
+- `G` returned tokens produce `max(G-1, 0)` decode invocations and cached generated tokens at `returned_outputs`, while `continuation_ready` produces `G` of each.
+- Decode startup latency scales with invocation count even when aggregate payload bytes are equal.
+- A cross-node flat ring uses inter-node bandwidth on its slowest rank path rather than applying an aggregate traffic fraction to every rank.
 
 ### Integration checks
 
@@ -466,4 +551,3 @@ The project is complete when:
 - NVIDIA H100 specifications: <https://www.nvidia.com/en-us/data-center/h100/>
 - NVIDIA HGX H100/H200/B200 components: <https://docs.nvidia.com/enterprise-reference-architectures/hgx-ai-factory-h100-h200-b200/latest/components.html>
 - NVIDIA ConnectX-7 specifications: <https://www.nvidia.com/content/dam/en-zz/Solutions/networking/infiniband/connectx-7-datasheet.pdf>
-
