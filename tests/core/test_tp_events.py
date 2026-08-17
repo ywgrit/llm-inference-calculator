@@ -251,9 +251,27 @@ def test_tp_one_returns_an_exact_empty_report() -> None:
     assert report.dimension == "tp"
     assert report.events == ()
     assert report.send_bytes_per_rank == 0
+    assert report.pipeline_stage_count == 1
+    assert report.send_bytes_by_pipeline_stage == (0,)
+    assert report.recv_bytes_by_pipeline_stage == (0,)
     assert report.cluster_aggregate_injected_bytes == 0
     assert report.result_class is ResultClass.EXACT
     assert any("tp=1" in assumption for assumption in report.assumptions)
+
+
+def test_tp_one_retains_all_pipeline_stages_in_zero_event_vectors() -> None:
+    report = build_tp_events(
+        _validated(
+            layers=3,
+            workload=WorkloadConfig(batch=1, prompt=3),
+            parallel=ParallelConfig(tp=1, pp=3),
+        )
+    )
+
+    assert report.events == ()
+    assert report.pipeline_stage_count == 3
+    assert report.send_bytes_by_pipeline_stage == (0, 0, 0)
+    assert report.recv_bytes_by_pipeline_stage == (0, 0, 0)
 
 
 def test_parallel_events_are_deeply_immutable_and_derived_totals_reconcile() -> None:
@@ -351,3 +369,30 @@ def test_event_builders_reject_forged_validated_derived_context(builder, forger)
 
     with pytest.raises(ConfigError, match="derived context.*canonical"):
         builder(forger(validated))
+
+
+@pytest.mark.parametrize("builder", [build_tp_events, build_pp_events])
+def test_report_rejects_pipeline_stage_count_that_excludes_an_event(builder) -> None:
+    report = builder(
+        _validated(
+            layers=2,
+            workload=WorkloadConfig(batch=2, prompt=8, generate=0),
+            parallel=ParallelConfig(tp=2, pp=2),
+        )
+    )
+
+    with pytest.raises(ConfigError, match="event.*pipeline_stage_count"):
+        replace(report, pipeline_stage_count=1)
+
+
+def test_report_rejects_non_positive_pipeline_stage_count() -> None:
+    report = build_tp_events(
+        _validated(
+            layers=1,
+            workload=WorkloadConfig(batch=1, prompt=1),
+            parallel=ParallelConfig(tp=1),
+        )
+    )
+
+    with pytest.raises(ConfigError, match="pipeline_stage_count.*positive"):
+        replace(report, pipeline_stage_count=0)

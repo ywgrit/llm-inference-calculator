@@ -310,6 +310,7 @@ class ParallelEventReport:
     events: tuple[ParallelCommunicationEvent, ...] | Sequence[ParallelCommunicationEvent]
     assumptions: tuple[str, ...] | Sequence[str]
     boundaries: tuple[str, ...] | Sequence[str]
+    pipeline_stage_count: int
     formula: str = field(init=False)
     substitution: str = field(init=False)
     result_class: ResultClass = field(init=False, default=ResultClass.EXACT)
@@ -317,6 +318,7 @@ class ParallelEventReport:
     def __post_init__(self) -> None:
         if self.dimension not in ("tp", "pp"):
             raise ConfigError("TP/PP report dimension must be 'tp' or 'pp'.")
+        _require_int(self.pipeline_stage_count, "pipeline_stage_count", minimum=1)
         if isinstance(self.events, (str, bytes)) or not isinstance(self.events, Sequence):
             raise ConfigError("events must be a sequence.")
         events = tuple(self.events)
@@ -324,6 +326,23 @@ class ParallelEventReport:
             raise ConfigError("events must contain ParallelCommunicationEvent values.")
         if any(event.dimension != self.dimension for event in events):
             raise ConfigError("every event dimension must match the report dimension.")
+        for event in events:
+            if event.dimension == "tp":
+                assert event.pipeline_stage is not None
+                if event.pipeline_stage >= self.pipeline_stage_count:
+                    raise ConfigError(
+                        "event pipeline stage must be less than pipeline_stage_count."
+                    )
+            else:
+                assert event.source_stage is not None
+                assert event.destination_stage is not None
+                if (
+                    event.source_stage >= self.pipeline_stage_count
+                    or event.destination_stage >= self.pipeline_stage_count
+                ):
+                    raise ConfigError(
+                        "event PP boundary stages must be less than pipeline_stage_count."
+                    )
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
         object.__setattr__(self, "boundaries", _text_tuple(self.boundaries, "boundaries"))
@@ -371,8 +390,7 @@ class ParallelEventReport:
 
     @property
     def send_bytes_by_pipeline_stage(self) -> tuple[int, ...]:
-        stage_count = self._pipeline_stage_count
-        totals = [0] * stage_count
+        totals = [0] * self.pipeline_stage_count
         for event in self.events:
             stage = event.pipeline_stage if event.dimension == "tp" else event.source_stage
             assert stage is not None
@@ -381,27 +399,12 @@ class ParallelEventReport:
 
     @property
     def recv_bytes_by_pipeline_stage(self) -> tuple[int, ...]:
-        stage_count = self._pipeline_stage_count
-        totals = [0] * stage_count
+        totals = [0] * self.pipeline_stage_count
         for event in self.events:
             stage = event.pipeline_stage if event.dimension == "tp" else event.destination_stage
             assert stage is not None
             totals[stage] += event.recv_bytes_per_rank
         return tuple(totals)
-
-    @property
-    def _pipeline_stage_count(self) -> int:
-        if not self.events:
-            return 0
-        if self.dimension == "tp":
-            return max(
-                event.pipeline_stage for event in self.events if event.pipeline_stage is not None
-            ) + 1
-        return max(
-            event.destination_stage
-            for event in self.events
-            if event.destination_stage is not None
-        ) + 1
 
     @property
     def one_group_aggregate_injected_bytes(self) -> int:
@@ -434,7 +437,9 @@ def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         "Does not infer framework fusion, overlap, topology, or contention.",
     )
     if parallel.tp == 1:
-        return ParallelEventReport("tp", (), assumptions, boundaries)
+        return ParallelEventReport(
+            "tp", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+        )
     return _build_tp_report(
         stage_layers=validated.pipeline_layers,
         phases=(
@@ -468,7 +473,9 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         "Does not model pipeline bubbles, scheduling, topology, overlap, or contention.",
     )
     if parallel.pp == 1:
-        return ParallelEventReport("pp", (), assumptions, boundaries)
+        return ParallelEventReport(
+            "pp", (), assumptions, boundaries, pipeline_stage_count=parallel.pp
+        )
 
     events = []
     group_multiplicity = parallel.replicas * parallel.cp * parallel.ep * parallel.tp
@@ -510,7 +517,13 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
                     lane_coordinates=_PP_LANE_COORDINATES,
                 )
             )
-    return ParallelEventReport("pp", tuple(events), assumptions, boundaries)
+    return ParallelEventReport(
+        "pp",
+        tuple(events),
+        assumptions,
+        boundaries,
+        pipeline_stage_count=parallel.pp,
+    )
 
 
 def tp_events_for_uniform_decode(
@@ -545,7 +558,7 @@ def tp_events_for_uniform_decode(
         "Does not infer prefill traffic, framework fusion, overlap, topology, or contention.",
     )
     if tp == 1 or steps == 0:
-        return ParallelEventReport("tp", (), assumptions, boundaries)
+        return ParallelEventReport("tp", (), assumptions, boundaries, pipeline_stage_count=1)
     workload_invocations = tuple(
         Invocation(
             id=f"uniform.decode.{index}",
@@ -627,7 +640,13 @@ def _build_tp_report(
                             pipeline_stage=stage,
                         )
                     )
-    return ParallelEventReport("tp", tuple(events), assumptions, boundaries)
+    return ParallelEventReport(
+        "tp",
+        tuple(events),
+        assumptions,
+        boundaries,
+        pipeline_stage_count=len(stage_layers),
+    )
 
 
 def _event_invocation(

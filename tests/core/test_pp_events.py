@@ -145,6 +145,9 @@ def test_pp_one_returns_empty_report() -> None:
 
     assert report.dimension == "pp"
     assert report.events == ()
+    assert report.pipeline_stage_count == 1
+    assert report.send_bytes_by_pipeline_stage == (0,)
+    assert report.recv_bytes_by_pipeline_stage == (0,)
     assert report.launch_count == 0
     assert report.cluster_aggregate_injected_bytes == 0
     assert any("pp=1" in assumption for assumption in report.assumptions)
