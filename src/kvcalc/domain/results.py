@@ -36,10 +36,6 @@ def _sequence(value: object, field_name: str, *, allow_empty: bool) -> tuple[obj
     return result
 
 
-def _nonempty_sequence(value: object, field_name: str) -> tuple[object, ...]:
-    return _sequence(value, field_name, allow_empty=False)
-
-
 @dataclass(frozen=True, slots=True, init=False)
 class FrozenMapping(Mapping[str, object]):
     """A recursively immutable mapping with explicit conversion for renderers."""
@@ -47,10 +43,15 @@ class FrozenMapping(Mapping[str, object]):
     _items: tuple[tuple[str, object], ...]
     _index: Mapping[str, object]
 
-    def __init__(self, values: Mapping[str, object]) -> None:
-        items = tuple((key, _freeze_data(value)) for key, value in values.items())
-        object.__setattr__(self, "_items", items)
-        object.__setattr__(self, "_index", MappingProxyType(dict(items)))
+    def __init__(self, values: Mapping[str, object], field_name: str = "mapping") -> None:
+        items = []
+        for key, value in values.items():
+            if not isinstance(key, str):
+                raise ConfigError(f"{field_name} mapping keys must be strings.")
+            items.append((key, _freeze_data(value, field_name)))
+        frozen_items = tuple(items)
+        object.__setattr__(self, "_items", frozen_items)
+        object.__setattr__(self, "_index", MappingProxyType(dict(frozen_items)))
 
     def __getitem__(self, key: str) -> object:
         return self._index[key]
@@ -62,19 +63,19 @@ class FrozenMapping(Mapping[str, object]):
         return len(self._items)
 
 
-def _freeze_data(value: object) -> object:
+def _freeze_data(value: object, field_name: str) -> object:
     if isinstance(value, FrozenMapping):
         return value
     if isinstance(value, Mapping):
-        return FrozenMapping(value)
+        return FrozenMapping(value, field_name)
     if isinstance(value, (str, bytes)):
         return value
     if isinstance(value, Sequence):
-        return tuple(_freeze_data(item) for item in value)
+        return tuple(_freeze_data(item, field_name) for item in value)
     if isinstance(value, frozenset):
-        return frozenset(_freeze_data(item) for item in value)
+        return frozenset(_freeze_data(item, field_name) for item in value)
     if isinstance(value, set):
-        return frozenset(_freeze_data(item) for item in value)
+        return frozenset(_freeze_data(item, field_name) for item in value)
     return value
 
 
@@ -93,7 +94,7 @@ def to_plain_data(value: object) -> object:
 def _frozen_mapping(value: object, field_name: str) -> FrozenMapping:
     if not isinstance(value, Mapping):
         raise ConfigError(f"{field_name} must be a mapping.")
-    return FrozenMapping(value)
+    return FrozenMapping(value, field_name)
 
 
 def _nonempty_display_content(value: object, field_name: str) -> None:
@@ -103,6 +104,30 @@ def _nonempty_display_content(value: object, field_name: str) -> None:
         raise ConfigError(f"{field_name} must not contain empty content.")
     if isinstance(value, (Mapping, Sequence)) and not isinstance(value, (str, bytes)) and not value:
         raise ConfigError(f"{field_name} must not contain empty content.")
+
+
+def _normalize_intermediates(value: object, *, user_visible: bool) -> object:
+    if isinstance(value, Mapping):
+        if user_visible and not value:
+            raise ConfigError("intermediates must not be empty.")
+        if user_visible:
+            for key, item in value.items():
+                _nonempty_display_content(key, "intermediates")
+                _nonempty_display_content(item, "intermediates")
+        return _frozen_mapping(value, "intermediates")
+
+    values = _sequence(value, "intermediates", allow_empty=not user_visible)
+    if user_visible:
+        for item in values:
+            _nonempty_display_content(item, "intermediates")
+    return tuple(_freeze_data(item, "intermediates") for item in values)
+
+
+def _normalize_text_sequence(value: object, field_name: str, *, user_visible: bool) -> tuple[object, ...]:
+    values = _sequence(value, field_name, allow_empty=not user_visible)
+    for item in values:
+        _nonempty_text(item, field_name)
+    return values
 
 
 @dataclass(frozen=True)
@@ -129,6 +154,7 @@ class Metric:
             raise ConfigError("time metric values must be finite.")
         if self.unit in _TIME_UNITS and self.value < 0:
             raise ConfigError("time metric values must be non-negative.")
+        object.__setattr__(self, "value", _freeze_data(self.value, "metric.value"))
 
 
 @dataclass(frozen=True)
@@ -153,27 +179,24 @@ class CalculationStep:
             raise ConfigError("metric must be a Metric.")
         if not isinstance(self.user_visible, bool):
             raise ConfigError("user_visible must be true or false.")
+        if self.user_visible:
+            for field_name in ("formula", "substitution", "engineering_meaning"):
+                _nonempty_text(getattr(self, field_name), field_name)
+        object.__setattr__(
+            self,
+            "intermediates",
+            _normalize_intermediates(self.intermediates, user_visible=self.user_visible),
+        )
+        for field_name in ("follow_up_ids", "boundaries", "provenance", "assumptions"):
+            object.__setattr__(
+                self,
+                field_name,
+                _normalize_text_sequence(
+                    getattr(self, field_name), field_name, user_visible=self.user_visible
+                ),
+            )
         if not self.user_visible:
             return
-        for field_name in ("formula", "substitution", "engineering_meaning"):
-            _nonempty_text(getattr(self, field_name), field_name)
-        if isinstance(self.intermediates, Mapping):
-            if not self.intermediates:
-                raise ConfigError("intermediates must not be empty.")
-            for key, value in self.intermediates.items():
-                _nonempty_display_content(key, "intermediates")
-                _nonempty_display_content(value, "intermediates")
-            object.__setattr__(self, "intermediates", _frozen_mapping(self.intermediates, "intermediates"))
-        else:
-            intermediates = _nonempty_sequence(self.intermediates, "intermediates")
-            for value in intermediates:
-                _nonempty_display_content(value, "intermediates")
-            object.__setattr__(self, "intermediates", intermediates)
-        for field_name in ("follow_up_ids", "boundaries", "provenance", "assumptions"):
-            values = _nonempty_sequence(getattr(self, field_name), field_name)
-            for value in values:
-                _nonempty_text(value, field_name)
-            object.__setattr__(self, field_name, values)
 
 
 @dataclass(frozen=True)

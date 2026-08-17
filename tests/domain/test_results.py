@@ -138,6 +138,25 @@ def test_hidden_calculation_step_still_requires_a_structured_metric():
     assert step.metric is metric
 
 
+def test_hidden_calculation_step_normalizes_and_deep_freezes_container_fields():
+    metric = Metric("internal.bytes", "Internal bytes", 1, "bytes", ResultClass.EXACT)
+    intermediates = {"nested": [1]}
+    provenance = ["internal input"]
+    step = CalculationStep(
+        id="step.internal",
+        title="Internal",
+        metric=metric,
+        intermediates=intermediates,
+        provenance=provenance,
+        user_visible=False,
+    )
+    intermediates["nested"].append(2)
+    provenance.append("mutated")
+
+    assert step.intermediates["nested"] == (1,)
+    assert step.provenance == ("internal input",)
+
+
 def test_frozen_result_contracts_do_not_retain_mutable_input_mappings():
     invocation_inputs = {"batch": 2}
     invocation = Invocation(id="input", name="Input", inputs=invocation_inputs)
@@ -190,6 +209,40 @@ def test_result_contracts_deep_freeze_nested_input_data_and_offer_plain_conversi
     with pytest.raises(TypeError):
         invocation.inputs["new"] = "value"
     assert to_plain_data(step.intermediates) == {"memory": {"per_layer": [16, 32]}}
+
+
+def test_sequence_intermediates_recursively_freeze_nested_containers():
+    nested_intermediate = {"tokens": [128]}
+    metric = Metric("kv_cache_bytes", "KV cache", 4096, "bytes", ResultClass.EXACT)
+    step = CalculationStep(
+        id="step.kv-cache",
+        title="KV cache bytes",
+        formula="layers * tokens",
+        substitution="32 * 128",
+        intermediates=(nested_intermediate,),
+        metric=metric,
+        engineering_meaning="Memory retained for the prompt.",
+        follow_up_ids=("metric.prefill-time",),
+        boundaries=("Single replica only.",),
+        provenance=("model config",),
+        assumptions=("No allocator padding.",),
+    )
+    nested_intermediate["tokens"].append(256)
+
+    assert step.intermediates[0]["tokens"] == (128,)
+
+
+def test_metric_value_recursively_freezes_mutable_containers():
+    value = {"components": [1, 2]}
+    metric = Metric("details", "Details", value, "items", ResultClass.EXACT)
+    value["components"].append(3)
+
+    assert metric.value["components"] == (1, 2)
+
+
+def test_result_mapping_keys_must_be_strings():
+    with pytest.raises(ConfigError, match="inputs"):
+        Invocation(id="input", name="Input", inputs={1: "invalid"})
 
 
 @pytest.mark.parametrize("invalid", [None, "not-a-sequence", (object(),)])
