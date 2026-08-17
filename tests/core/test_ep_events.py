@@ -248,3 +248,23 @@ def test_ep_stage_moe_repeats_are_consistent_and_bounded_by_pipeline_layers() ->
     )
     with pytest.raises(ConfigError, match="EP repeat_count.*pipeline_layers"):
         replace(report, events=excessive_events)
+
+
+def test_ep_report_rejects_missing_family_and_coordinated_factor_forge() -> None:
+    report = build_ep_events(_validated())
+    assert report.events
+
+    with pytest.raises(ConfigError, match="EP event signatures"):
+        replace(report, events=report.events[1:])
+
+    event = report.events[0]
+    forged_event = replace(
+        event,
+        top_k=event.top_k * 2,
+        payload_hidden=event.payload_hidden // 2,
+    )
+    with pytest.raises(ConfigError, match="EP factor metadata.*source evidence"):
+        replace(
+            report,
+            events=tuple(forged_event if item is event else item for item in report.events),
+        )

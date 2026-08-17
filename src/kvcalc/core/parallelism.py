@@ -7,10 +7,18 @@ that disagree with the selected collective primitive.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Mapping, Sequence
 
-from kvcalc.domain.model import ConfigError, PDConfig, ParallelConfig, TopologyConfig
+from kvcalc.domain.model import (
+    ConfigError,
+    ModelConfig,
+    PDConfig,
+    ParallelConfig,
+    TopologyConfig,
+    WorkloadConfig,
+)
 from kvcalc.domain.results import Invocation, ResultClass
 
 from .collectives import (
@@ -25,6 +33,7 @@ from .kv_cache import KVLayout, build_kv_layout
 from .paging import KVPlacementReport, allocate_pages, calculate_kv_report
 from .placement import RankCoord, iter_rank_coords, pipeline_layer_allocation
 from .validate import ValidatedConfiguration, validate_configuration
+from .workload import WorkloadSeries
 
 
 ParallelDimension = Literal["tp", "pp", "ep", "cp", "pd"]
@@ -393,6 +402,48 @@ class ParallelCommunicationEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class EventSourceEvidence:
+    """Canonical immutable inputs from which production event reports are derived."""
+
+    model: ModelConfig
+    workload: WorkloadConfig
+    series: WorkloadSeries
+    parallel: ParallelConfig
+    topology: TopologyConfig
+    pipeline_layers: tuple[int, ...] | Sequence[int]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model, ModelConfig):
+            raise ConfigError("source evidence model must be a ModelConfig.")
+        if not isinstance(self.workload, WorkloadConfig):
+            raise ConfigError("source evidence workload must be a WorkloadConfig.")
+        if not isinstance(self.series, WorkloadSeries):
+            raise ConfigError("source evidence series must be a WorkloadSeries.")
+        if not isinstance(self.parallel, ParallelConfig):
+            raise ConfigError("source evidence parallel must be a ParallelConfig.")
+        if not isinstance(self.topology, TopologyConfig):
+            raise ConfigError("source evidence topology must be a TopologyConfig.")
+        if isinstance(self.pipeline_layers, (str, bytes)) or not isinstance(
+            self.pipeline_layers, Sequence
+        ):
+            raise ConfigError("source evidence pipeline_layers must be a sequence.")
+        pipeline_layers = tuple(self.pipeline_layers)
+        canonical = validate_configuration(
+            self.model,
+            self.workload,
+            self.parallel,
+            self.topology,
+            series=self.series,
+        )
+        if canonical.series != self.series:
+            raise ConfigError("source evidence series must match its workload.")
+        if canonical.pipeline_layers != pipeline_layers:
+            raise ConfigError("source evidence pipeline_layers must match canonical allocation.")
+        object.__setattr__(self, "series", canonical.series)
+        object.__setattr__(self, "pipeline_layers", pipeline_layers)
+
+
+@dataclass(frozen=True, slots=True)
 class ParallelEventReport:
     """Immutable aggregate of exact or explicitly modeled communication families."""
 
@@ -403,6 +454,7 @@ class ParallelEventReport:
     pipeline_stage_count: int
     pipeline_layers: tuple[int, ...] | Sequence[int]
     parallel: ParallelConfig
+    source_evidence: EventSourceEvidence
     formula: str = field(init=False)
     substitution: str = field(init=False)
     result_class: ResultClass = field(init=False, default=ResultClass.EXACT)
@@ -412,6 +464,8 @@ class ParallelEventReport:
             raise ConfigError("report dimension must be 'tp', 'pp', 'ep', or 'cp'.")
         if not isinstance(self.parallel, ParallelConfig):
             raise ConfigError("parallel must be a ParallelConfig.")
+        if not isinstance(self.source_evidence, EventSourceEvidence):
+            raise ConfigError("source_evidence must be EventSourceEvidence.")
         _require_int(self.pipeline_stage_count, "pipeline_stage_count", minimum=1)
         if isinstance(self.pipeline_layers, (str, bytes)) or not isinstance(
             self.pipeline_layers, Sequence
@@ -432,6 +486,8 @@ class ParallelEventReport:
         if pipeline_layers != expected_pipeline_layers:
             raise ConfigError("pipeline_layers must match report parallel allocation.")
         object.__setattr__(self, "pipeline_layers", pipeline_layers)
+        if pipeline_layers != self.source_evidence.pipeline_layers:
+            raise ConfigError("pipeline_layers must match source evidence.")
         if isinstance(self.events, (str, bytes)) or not isinstance(self.events, Sequence):
             raise ConfigError("events must be a sequence.")
         events = tuple(self.events)
@@ -552,6 +608,9 @@ class ParallelEventReport:
                 raise ConfigError(
                     "parallel.tp_profile must match each TP primitive signature."
                 )
+        if self.parallel != self.source_evidence.parallel:
+            raise ConfigError("report parallel must match source evidence.")
+        self._validate_source_projection(events)
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
         object.__setattr__(self, "boundaries", _text_tuple(self.boundaries, "boundaries"))
@@ -589,6 +648,177 @@ class ParallelEventReport:
             if self.dimension == "ep" and events
             else ResultClass.EXACT,
         )
+
+    def _validate_source_projection(
+        self,
+        events: tuple[ParallelCommunicationEvent, ...],
+    ) -> None:
+        evidence = self.source_evidence
+        validated = validate_configuration(
+            evidence.model,
+            evidence.workload,
+            evidence.parallel,
+            evidence.topology,
+            series=evidence.series,
+        )
+        phase_invocations = {
+            "prefill": validated.series.prefill,
+            "decode": validated.series.decode,
+        }
+        nonempty_phases = tuple(
+            phase for phase, invocations in phase_invocations.items() if invocations
+        )
+        expected_signatures: list[tuple[object, ...]] = []
+        if self.dimension == "tp" and self.parallel.tp > 1:
+            primitives = (
+                ("allreduce",)
+                if self.parallel.tp_profile == "allreduce"
+                else ("allgather", "reducescatter")
+            )
+            expected_signatures = [
+                (phase, stage, boundary, primitive)
+                for phase in nonempty_phases
+                for stage in range(self.parallel.pp)
+                for boundary in _TP_BOUNDARIES
+                for primitive in primitives
+            ]
+        elif self.dimension == "pp" and self.parallel.pp > 1:
+            expected_signatures = [
+                (
+                    phase,
+                    source_stage,
+                    source_stage + 1,
+                    f"stage_{source_stage}_to_{source_stage + 1}",
+                    "p2p",
+                )
+                for phase in nonempty_phases
+                for source_stage in range(self.parallel.pp - 1)
+            ]
+        elif self.dimension == "ep" and self.parallel.ep > 1:
+            assert validated.model.moe is not None
+            stage_moe_layers = _stage_moe_layer_counts(
+                validated.pipeline_layers,
+                dense_layers=validated.model.moe.dense_layers,
+            )
+            expected_signatures = [
+                (phase, stage, boundary, "alltoall")
+                for phase in nonempty_phases
+                for stage, moe_layers in enumerate(stage_moe_layers)
+                if moe_layers > 0
+                for boundary in _EP_BOUNDARIES
+            ]
+        elif self.dimension == "cp" and self.parallel.cp > 1:
+            expected_signatures = [
+                ("prefill", stage, _CP_BOUNDARY, "allgather")
+                for stage in range(self.parallel.pp)
+            ]
+
+        actual_signatures = [
+            (
+                (
+                    event.phase,
+                    event.source_stage,
+                    event.destination_stage,
+                    event.boundary,
+                    event.primitive,
+                )
+                if self.dimension == "pp"
+                else (
+                    event.phase,
+                    event.pipeline_stage,
+                    event.boundary,
+                    event.primitive,
+                )
+            )
+            for event in events
+        ]
+        if Counter(actual_signatures) != Counter(expected_signatures):
+            raise ConfigError(
+                f"{self.dimension.upper()} event signatures must exactly match source evidence."
+            )
+
+        layout = build_kv_layout(validated.model, validated.parallel)
+        stage_moe_layers = (
+            _stage_moe_layer_counts(
+                validated.pipeline_layers,
+                dense_layers=validated.model.moe.dense_layers,
+            )
+            if validated.model.moe is not None
+            else tuple(0 for _ in validated.pipeline_layers)
+        )
+        expected_ep_payload_hidden = (
+            validated.model.hidden_size // validated.parallel.tp
+            if validated.parallel.ep_payload_sharded_by_tp
+            else validated.model.hidden_size
+        )
+        expected_ep_mode = (
+            "tp_sharded"
+            if validated.parallel.ep_payload_sharded_by_tp
+            else "full_hidden"
+        )
+        for event in events:
+            source_invocations = phase_invocations[event.phase]
+            expected_invocation_keys = tuple(
+                (invocation.id, invocation.index) for invocation in source_invocations
+            )
+            actual_invocation_keys = tuple(
+                (invocation.workload_invocation_id, invocation.workload_index)
+                for invocation in event.invocations
+            )
+            if actual_invocation_keys != expected_invocation_keys:
+                raise ConfigError(
+                    "event invocations must exactly match phase source evidence."
+                )
+            if self.dimension == "ep" and (
+                validated.model.moe is None
+                or event.top_k != validated.model.moe.top_k
+                or event.payload_hidden != expected_ep_payload_hidden
+                or event.ep_payload_mode != expected_ep_mode
+            ):
+                raise ConfigError("EP factor metadata must exactly match source evidence.")
+            for invocation, source_invocation in zip(
+                event.invocations,
+                source_invocations,
+                strict=True,
+            ):
+                active_tokens = _local_active_tokens(validated, source_invocation)
+                if invocation.active_tokens != active_tokens:
+                    raise ConfigError("invocation active_tokens must match source evidence.")
+                if self.dimension in ("tp", "pp"):
+                    expected_elements = active_tokens * validated.model.hidden_size
+                    expected_element_bytes = validated.model.activation_dtype.bytes
+                    expected_repeat = (
+                        validated.pipeline_layers[event.pipeline_stage]
+                        if self.dimension == "tp"
+                        else 1
+                    )
+                elif self.dimension == "ep":
+                    assert validated.model.moe is not None
+                    assert event.pipeline_stage is not None
+                    expected_elements = (
+                        active_tokens
+                        * validated.model.moe.top_k
+                        * expected_ep_payload_hidden
+                    )
+                    expected_element_bytes = validated.model.activation_dtype.bytes
+                    expected_repeat = stage_moe_layers[event.pipeline_stage]
+                else:
+                    assert event.pipeline_stage is not None
+                    expected_elements = (
+                        active_tokens
+                        * validated.parallel.cp
+                        * layout.local_elements_per_token_per_layer
+                    )
+                    expected_element_bytes = validated.model.kv_dtype.bytes
+                    expected_repeat = validated.pipeline_layers[event.pipeline_stage]
+                if (
+                    invocation.element_count != expected_elements
+                    or invocation.element_bytes != expected_element_bytes
+                    or invocation.repeat_count != expected_repeat
+                ):
+                    raise ConfigError(
+                        "invocation shape, dtype, and repeat_count must match source evidence."
+                    )
 
     @property
     def launch_count(self) -> int:
@@ -770,6 +1000,7 @@ class PDTransferReport:
     source_nodes: tuple[int, ...] | Sequence[int]
     destination_nodes: tuple[int, ...] | Sequence[int]
     pd_config: PDConfig
+    source_evidence: EventSourceEvidence
     formula: str = field(init=False)
     substitution: str = field(init=False)
     dimension: Literal["pd"] = field(init=False, default="pd")
@@ -785,6 +1016,8 @@ class PDTransferReport:
             raise ConfigError("parallel must be a ParallelConfig.")
         if not isinstance(self.pd_config, PDConfig):
             raise ConfigError("pd_config must be a PDConfig.")
+        if not isinstance(self.source_evidence, EventSourceEvidence):
+            raise ConfigError("source_evidence must be EventSourceEvidence.")
         _require_int(self.gpus_per_node, "gpus_per_node", minimum=1)
         node_lists = {}
         for field_name in ("source_nodes", "destination_nodes"):
@@ -803,19 +1036,24 @@ class PDTransferReport:
         ):
             raise ConfigError("report ordered node lists must match PD config.")
         if tuple(event.linear_rank for event in events) != tuple(range(len(events))):
-            raise ConfigError("PD events must be contiguous in linear-rank order.")
+            raise ConfigError(
+                "PD canonical rank rows must be contiguous in linear-rank order."
+            )
         if events and self.parallel.replicas != 1:
             raise ConfigError("PD v1 event coordinates require parallel.replicas=1.")
         if tuple(event.coord for event in events) != (
             iter_rank_coords(self.parallel) if events else ()
         ):
             raise ConfigError(
-                "PD event coordinates must exactly match the canonical parallel lattice."
+                "PD canonical rank rows and coordinates must exactly match the canonical "
+                "parallel lattice."
             )
         if len({event.payload_mode for event in events}) > 1:
             raise ConfigError("PD events in one report must use the same payload_mode.")
         if bool(events) != self.pd_config.enabled:
-            raise ConfigError("PD config enabled state must match report events.")
+            raise ConfigError(
+                "PD canonical rank rows must match the config enabled state."
+            )
         if any(event.payload_mode != self.pd_config.payload_mode for event in events):
             raise ConfigError("event payload_mode must match PD config.")
         source_endpoints = {
@@ -849,6 +1087,41 @@ class PDTransferReport:
                 ):
                     raise ConfigError(
                         "PD event endpoints must match ordered node slots and local GPU indices."
+                    )
+        evidence = self.source_evidence
+        if self.parallel != evidence.parallel:
+            raise ConfigError("PD parallel must match source evidence.")
+        if self.gpus_per_node != evidence.topology.gpus_per_node:
+            raise ConfigError("PD gpus_per_node must match source evidence topology.")
+        evidence_pd = evidence.topology.pd if evidence.topology.pd is not None else PDConfig()
+        if self.pd_config != evidence_pd:
+            raise ConfigError("PD config must match source evidence topology.")
+        canonical = validate_configuration(
+            evidence.model,
+            evidence.workload,
+            evidence.parallel,
+            evidence.topology,
+            series=evidence.series,
+        )
+        if events:
+            canonical_kv = calculate_kv_report(canonical)
+            if len(events) != len(canonical_kv.ranks):
+                raise ConfigError("PD events must contain every canonical rank row exactly once.")
+            for event, rank in zip(events, canonical_kv.ranks, strict=True):
+                expected_effective = rank.bytes.prompt_bytes
+                expected_allocated = (
+                    allocate_pages(rank.local_prompt_lengths, rank.block_size).allocated_tokens
+                    * rank.local_layer_count
+                    * rank.local_bytes_per_token_per_layer
+                )
+                if (
+                    event.linear_rank != rank.linear_rank
+                    or event.coord != rank.coord
+                    or event.effective_prompt_bytes != expected_effective
+                    or event.allocated_prompt_bytes != expected_allocated
+                ):
+                    raise ConfigError(
+                        "PD canonical rank prompt byte evidence must match source evidence."
                     )
         object.__setattr__(self, "events", events)
         object.__setattr__(self, "assumptions", _text_tuple(self.assumptions, "assumptions"))
@@ -929,6 +1202,16 @@ class ParallelEventBundle:
                 raise ConfigError(
                     f"{dimension.upper()} report parallel must match bundle parallel."
                 )
+        source_evidence = self.tp.source_evidence
+        if any(
+            report.source_evidence != source_evidence
+            for _dimension, report in expected[1:]
+        ) or self.pd.source_evidence != source_evidence:
+            raise ConfigError("all bundle reports must use matching source evidence.")
+        if source_evidence.parallel != self.parallel:
+            raise ConfigError("bundle parallel must match source evidence.")
+        if source_evidence.topology != self.topology:
+            raise ConfigError("bundle topology must match source evidence.")
         for dimension, report, degree in (
             ("TP", self.tp, self.parallel.tp),
             ("EP", self.ep, self.parallel.ep),
@@ -940,10 +1223,192 @@ class ParallelEventBundle:
                 )
 
 
+@dataclass(frozen=True, slots=True)
+class UniformTPDecodeSummary:
+    """Self-validating TP worked example independent of canonical configuration reports."""
+
+    layers: int
+    batch: int
+    steps: int
+    hidden_size: int
+    element_bytes: int
+    tp: int
+    profile: Literal["allreduce", "reduce_scatter_allgather"]
+    events: tuple[ParallelCommunicationEvent, ...] | Sequence[ParallelCommunicationEvent]
+    formula: str = field(init=False)
+    substitution: str = field(init=False)
+    assumptions: tuple[str, ...] = field(init=False)
+    boundaries: tuple[str, ...] = field(init=False)
+    dimension: Literal["tp"] = field(init=False, default="tp")
+    pipeline_stage_count: int = field(init=False, default=1)
+    result_class: ResultClass = field(init=False, default=ResultClass.EXACT)
+
+    def __post_init__(self) -> None:
+        for field_name, value, minimum in (
+            ("layers", self.layers, 1),
+            ("batch", self.batch, 1),
+            ("steps", self.steps, 0),
+            ("hidden_size", self.hidden_size, 1),
+            ("element_bytes", self.element_bytes, 1),
+            ("tp", self.tp, 1),
+        ):
+            _require_int(value, f"uniform TP decode {field_name}", minimum=minimum)
+        if self.profile not in ("allreduce", "reduce_scatter_allgather"):
+            raise ConfigError(
+                "uniform TP decode profile must be 'allreduce' or "
+                "'reduce_scatter_allgather'."
+            )
+        if isinstance(self.events, (str, bytes)) or not isinstance(
+            self.events, Sequence
+        ):
+            raise ConfigError("uniform TP decode events must be a sequence.")
+        events = tuple(self.events)
+        if not all(isinstance(event, ParallelCommunicationEvent) for event in events):
+            raise ConfigError(
+                "uniform TP decode events must contain communication events."
+            )
+        primitives = (
+            ("allreduce",)
+            if self.profile == "allreduce"
+            else ("allgather", "reducescatter")
+        )
+        expected_signatures = (
+            []
+            if self.tp == 1 or self.steps == 0
+            else [
+                ("decode", 0, boundary, primitive)
+                for boundary in _TP_BOUNDARIES
+                for primitive in primitives
+            ]
+        )
+        actual_signatures = [
+            (event.phase, event.pipeline_stage, event.boundary, event.primitive)
+            for event in events
+        ]
+        if Counter(actual_signatures) != Counter(expected_signatures):
+            raise ConfigError(
+                "uniform TP decode event signatures must exactly match retained inputs."
+            )
+        expected_invocations = tuple(
+            (f"uniform.decode.{index}", index) for index in range(self.steps)
+        )
+        for event in events:
+            if event.group_size != self.tp or event.group_multiplicity != 1:
+                raise ConfigError(
+                    "uniform TP decode TP group metadata must match retained inputs."
+                )
+            if any(
+                invocation.traffic.padding_bytes != 0
+                or invocation.traffic.padded_elements
+                != invocation.traffic.input_elements
+                for invocation in event.invocations
+            ):
+                raise ConfigError("uniform TP decode traffic must be unpadded.")
+            actual_invocations = tuple(
+                (invocation.workload_invocation_id, invocation.workload_index)
+                for invocation in event.invocations
+            )
+            if actual_invocations != expected_invocations:
+                raise ConfigError(
+                    "uniform TP decode invocations must exactly match retained steps."
+                )
+            if any(
+                invocation.active_tokens != self.batch
+                or invocation.element_count != self.batch * self.hidden_size
+                or invocation.element_bytes != self.element_bytes
+                or invocation.repeat_count != self.layers
+                for invocation in event.invocations
+            ):
+                raise ConfigError(
+                    "uniform TP decode invocation shape must match retained inputs."
+                )
+        object.__setattr__(self, "events", events)
+        object.__setattr__(
+            self,
+            "formula",
+            "summary bytes = sum(exact TP event bytes for two activation boundaries)",
+        )
+        object.__setattr__(
+            self,
+            "substitution",
+            f"events={_format_exact_int(len(events))}, "
+            f"launches={_format_exact_int(self.launch_count)}, "
+            f"send={_format_exact_bytes(self.send_bytes_per_rank)}, "
+            f"recv={_format_exact_bytes(self.recv_bytes_per_rank)}",
+        )
+        object.__setattr__(
+            self,
+            "assumptions",
+            (
+                "Uniform decode gives every invocation the same active batch.",
+                "tp=1 or steps=0 retains an exact empty worked summary.",
+            ),
+        )
+        object.__setattr__(
+            self,
+            "boundaries",
+            (
+                "This worked summary contains decode activation collectives only.",
+                "It is not a canonical configuration-derived ParallelEventReport.",
+            ),
+        )
+
+    @property
+    def pipeline_layers(self) -> tuple[int, ...]:
+        return (self.layers,)
+
+    @property
+    def parallel(self) -> ParallelConfig:
+        return ParallelConfig(tp=self.tp, tp_profile=self.profile)
+
+    @property
+    def launch_count(self) -> int:
+        return sum(event.launch_count for event in self.events)
+
+    @property
+    def cluster_launch_count(self) -> int:
+        return sum(
+            event.group_multiplicity * event.launch_count for event in self.events
+        )
+
+    @property
+    def send_bytes_per_rank(self) -> int:
+        return sum(event.send_bytes_per_rank for event in self.events)
+
+    @property
+    def send_bytes_by_pipeline_stage(self) -> tuple[int, ...]:
+        return (self.send_bytes_per_rank,)
+
+    @property
+    def recv_bytes_per_rank(self) -> int:
+        return sum(event.recv_bytes_per_rank for event in self.events)
+
+    @property
+    def recv_bytes_by_pipeline_stage(self) -> tuple[int, ...]:
+        return (self.recv_bytes_per_rank,)
+
+    @property
+    def one_group_aggregate_injected_bytes(self) -> int:
+        return sum(event.one_group_aggregate_injected_bytes for event in self.events)
+
+    @property
+    def one_group_aggregate_received_bytes(self) -> int:
+        return sum(event.one_group_aggregate_received_bytes for event in self.events)
+
+    @property
+    def cluster_aggregate_injected_bytes(self) -> int:
+        return sum(event.cluster_aggregate_injected_bytes for event in self.events)
+
+    @property
+    def cluster_aggregate_received_bytes(self) -> int:
+        return sum(event.cluster_aggregate_received_bytes for event in self.events)
+
+
 def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     """Generate exact TP activation collective events from validated ownership."""
 
     validated = _canonical_validated(validated)
+    source_evidence = _source_evidence(validated)
     parallel = validated.parallel
     assumptions = (
         "TP events use local EP request ownership and local CP sequence shards.",
@@ -962,6 +1427,7 @@ def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
             pipeline_stage_count=parallel.pp,
             pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
+            source_evidence=source_evidence,
         )
     return _build_tp_report(
         stage_layers=validated.pipeline_layers,
@@ -979,6 +1445,7 @@ def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         assumptions=assumptions,
         boundaries=boundaries,
         parallel=parallel,
+        source_evidence=source_evidence,
     )
 
 
@@ -986,6 +1453,7 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     """Generate adjacent-stage P2P activation transfers for matching PP lanes."""
 
     validated = _canonical_validated(validated)
+    source_evidence = _source_evidence(validated)
     parallel = validated.parallel
     assumptions = (
         "PP events use local EP request ownership and local CP sequence shards.",
@@ -1005,6 +1473,7 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
             pipeline_stage_count=parallel.pp,
             pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
+            source_evidence=source_evidence,
         )
 
     events = []
@@ -1055,6 +1524,7 @@ def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         pipeline_stage_count=parallel.pp,
         pipeline_layers=validated.pipeline_layers,
         parallel=parallel,
+        source_evidence=source_evidence,
     )
 
 
@@ -1062,6 +1532,7 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     """Model uniform MoE dispatch/combine AllToAll traffic per pipeline stage."""
 
     validated = _canonical_validated(validated)
+    source_evidence = _source_evidence(validated)
     parallel = validated.parallel
     assumptions = (
         "Uniform routing is an explicit estimate assumption, not measured router behavior.",
@@ -1082,6 +1553,7 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
             pipeline_stage_count=parallel.pp,
             pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
+            source_evidence=source_evidence,
         )
     moe = validated.model.moe
     if moe is None:
@@ -1153,6 +1625,7 @@ def build_ep_events(validated: ValidatedConfiguration) -> ParallelEventReport:
         pipeline_stage_count=parallel.pp,
         pipeline_layers=validated.pipeline_layers,
         parallel=parallel,
+        source_evidence=source_evidence,
     )
 
 
@@ -1163,6 +1636,7 @@ def build_cp_events(
     """Model prefill KV context exchange as a ring AllGather per local layer."""
 
     validated = _canonical_validated(validated)
+    source_evidence = _source_evidence(validated)
     parallel = validated.parallel
     assumptions = (
         "CP events use validated equal contiguous sequence shards.",
@@ -1186,6 +1660,7 @@ def build_cp_events(
             pipeline_stage_count=parallel.pp,
             pipeline_layers=validated.pipeline_layers,
             parallel=parallel,
+            source_evidence=source_evidence,
         )
 
     events = []
@@ -1231,6 +1706,7 @@ def build_cp_events(
         pipeline_stage_count=parallel.pp,
         pipeline_layers=validated.pipeline_layers,
         parallel=parallel,
+        source_evidence=source_evidence,
     )
 
 
@@ -1244,6 +1720,7 @@ def build_pd_events(
     """Build one byte-exact P2P KV transfer for every matching PD rank coordinate."""
 
     validated = _canonical_validated(validated)
+    source_evidence = _source_evidence(validated)
     assumptions = (
         "PD v1 maps source and destination canonical rank coordinates one-to-one.",
         "PD transfers prompt KV once; effective uses prompt bytes and allocated applies "
@@ -1265,6 +1742,7 @@ def build_pd_events(
             source_nodes=disabled_pd.source_nodes,
             destination_nodes=disabled_pd.destination_nodes,
             pd_config=disabled_pd,
+            source_evidence=source_evidence,
         )
     expected_source_layout = build_kv_layout(validated.model, validated.parallel)
     if kv_report is None:
@@ -1356,6 +1834,7 @@ def build_pd_events(
         source_nodes=pd.source_nodes,
         destination_nodes=pd.destination_nodes,
         pd_config=pd,
+        source_evidence=source_evidence,
     )
 
 
@@ -1386,7 +1865,7 @@ def tp_events_for_uniform_decode(
     element_bytes: int,
     tp: int,
     profile: Literal["allreduce", "reduce_scatter_allgather"] = "allreduce",
-) -> ParallelEventReport:
+) -> UniformTPDecodeSummary:
     """Convenience worked-example builder using the production TP event arithmetic."""
 
     for field_name, value, minimum in (
@@ -1400,24 +1879,16 @@ def tp_events_for_uniform_decode(
         _require_int(value, field_name, minimum=minimum)
     if profile not in ("allreduce", "reduce_scatter_allgather"):
         raise ConfigError("profile must be 'allreduce' or 'reduce_scatter_allgather'.")
-    assumptions = (
-        "Uniform decode gives every invocation the same active batch.",
-        "tp=1 emits no network events; the exact zero is retained by this report.",
-    )
-    boundaries = (
-        "This convenience report contains decode activation collectives only.",
-        "Does not infer prefill traffic, framework fusion, overlap, topology, or contention.",
-    )
-    example_parallel = ParallelConfig(tp=tp, tp_profile=profile)
     if tp == 1 or steps == 0:
-        return ParallelEventReport(
-            "tp",
-            (),
-            assumptions,
-            boundaries,
-            pipeline_stage_count=1,
-            pipeline_layers=(layers,),
-            parallel=example_parallel,
+        return UniformTPDecodeSummary(
+            layers=layers,
+            batch=batch,
+            steps=steps,
+            hidden_size=hidden_size,
+            element_bytes=element_bytes,
+            tp=tp,
+            profile=profile,
+            events=(),
         )
     workload_invocations = tuple(
         Invocation(
@@ -1430,19 +1901,52 @@ def tp_events_for_uniform_decode(
         )
         for index in range(steps)
     )
-    return _build_tp_report(
-        stage_layers=(layers,),
-        phases=(("decode", workload_invocations),),
-        local_tokens=lambda invocation: invocation.active_tokens or 0,
+    primitives = (
+        ("allreduce",)
+        if profile == "allreduce"
+        else ("allgather", "reducescatter")
+    )
+    events = []
+    for boundary in _TP_BOUNDARIES:
+        for primitive in primitives:
+            builder = _PRIMITIVE_BUILDERS[primitive]
+            invocations = tuple(
+                _event_invocation(
+                    invocation,
+                    phase="decode",
+                    active_tokens=batch,
+                    hidden_size=hidden_size,
+                    element_bytes=element_bytes,
+                    repeat_count=layers,
+                    traffic_builder=lambda elements, bytes_, builder=builder: builder(
+                        elements, bytes_, tp, False
+                    ),
+                )
+                for invocation in workload_invocations
+            )
+            events.append(
+                ParallelCommunicationEvent(
+                    id=f"tp.decode.stage_0.{boundary}.{primitive}",
+                    name=f"TP decode stage 0 {boundary} {primitive}",
+                    dimension="tp",
+                    phase="decode",
+                    boundary=boundary,
+                    primitive=primitive,
+                    group_size=tp,
+                    group_multiplicity=1,
+                    invocations=invocations,
+                    pipeline_stage=0,
+                )
+            )
+    return UniformTPDecodeSummary(
+        layers=layers,
+        batch=batch,
+        steps=steps,
         hidden_size=hidden_size,
         element_bytes=element_bytes,
         tp=tp,
         profile=profile,
-        pad=False,
-        group_multiplicity=1,
-        assumptions=assumptions,
-        boundaries=boundaries,
-        parallel=example_parallel,
+        events=tuple(events),
     )
 
 
@@ -1460,6 +1964,7 @@ def _build_tp_report(
     assumptions: tuple[str, ...],
     boundaries: tuple[str, ...],
     parallel: ParallelConfig,
+    source_evidence: EventSourceEvidence,
 ) -> ParallelEventReport:
     primitives = (
         ("allreduce",)
@@ -1510,6 +2015,7 @@ def _build_tp_report(
         pipeline_stage_count=len(stage_layers),
         pipeline_layers=stage_layers,
         parallel=parallel,
+        source_evidence=source_evidence,
     )
 
 
@@ -1608,13 +2114,26 @@ def _canonical_validated(validated: object) -> ValidatedConfiguration:
     return canonical
 
 
+def _source_evidence(validated: ValidatedConfiguration) -> EventSourceEvidence:
+    return EventSourceEvidence(
+        model=validated.model,
+        workload=validated.workload,
+        series=validated.series,
+        parallel=validated.parallel,
+        topology=validated.topology,
+        pipeline_layers=validated.pipeline_layers,
+    )
+
+
 __all__ = [
+    "EventSourceEvidence",
     "PDTransferEvent",
     "PDTransferReport",
     "ParallelCommunicationEvent",
     "ParallelEventBundle",
     "ParallelEventInvocation",
     "ParallelEventReport",
+    "UniformTPDecodeSummary",
     "build_cp_events",
     "build_ep_events",
     "build_parallel_events",

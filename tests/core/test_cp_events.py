@@ -151,3 +151,13 @@ def test_cp_report_binds_stage_layer_repeat_counts() -> None:
             report,
             events=tuple(forged_event if item is event else item for item in report.events),
         )
+
+
+def test_cp_report_rejects_empty_or_missing_event_families() -> None:
+    report = build_cp_events(_validated())
+    assert len(report.events) > 1
+
+    with pytest.raises(ConfigError, match="CP event signatures"):
+        replace(report, events=())
+    with pytest.raises(ConfigError, match="CP event signatures"):
+        replace(report, events=report.events[1:])

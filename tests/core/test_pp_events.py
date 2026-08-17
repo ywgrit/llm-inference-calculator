@@ -194,3 +194,17 @@ def test_pp_report_requires_one_launch_per_boundary_invocation() -> None:
 
     with pytest.raises(ConfigError, match="PP invocation repeat_count.*one"):
         replace(report, events=(forged, *report.events[1:]))
+
+
+def test_pp_report_rejects_empty_or_missing_event_families() -> None:
+    report = build_pp_events(
+        _validated(
+            workload=WorkloadConfig(batch=2, prompt=8, generate=2),
+            parallel=ParallelConfig(tp=2, pp=2),
+        )
+    )
+
+    with pytest.raises(ConfigError, match="PP event signatures"):
+        replace(report, events=())
+    with pytest.raises(ConfigError, match="PP event signatures"):
+        replace(report, events=report.events[1:])

@@ -7,6 +7,7 @@ from kvcalc.core import (
     ParallelCommunicationEvent,
     build_pp_events,
     build_tp_events,
+    ring_allreduce,
     tp_events_for_uniform_decode,
     validate_configuration,
 )
@@ -565,3 +566,200 @@ def test_whole_bundle_rejects_explicit_pipeline_allocation_forge() -> None:
             pd=replace(bundle.pd, parallel=forged_parallel),
             parallel=forged_parallel,
         )
+
+
+def test_tp_report_rejects_empty_or_missing_event_families() -> None:
+    report = build_tp_events(_validated())
+
+    with pytest.raises(ConfigError, match="TP event signatures"):
+        replace(report, events=())
+    with pytest.raises(ConfigError, match="TP event signatures"):
+        replace(report, events=report.events[1:])
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "reordered", "wrong_id_index"])
+def test_tp_report_rejects_noncanonical_phase_invocations(mutation) -> None:
+    report = build_tp_events(_validated())
+    event = _event(
+        report,
+        phase="decode",
+        stage=0,
+        boundary="attention_output",
+    )
+    invocations = event.invocations
+    assert len(invocations) >= 2
+    if mutation == "missing":
+        forged_invocations = invocations[:-1]
+    elif mutation == "duplicate":
+        forged_invocations = (*invocations, invocations[-1])
+    elif mutation == "reordered":
+        forged_invocations = (invocations[1], invocations[0], *invocations[2:])
+    else:
+        forged_invocations = (
+            replace(
+                invocations[0],
+                workload_invocation_id="decode.forged",
+                workload_index=99,
+            ),
+            *invocations[1:],
+        )
+    forged_event = replace(event, invocations=forged_invocations)
+
+    with pytest.raises(ConfigError, match="invocations.*source evidence"):
+        replace(
+            report,
+            events=tuple(forged_event if item is event else item for item in report.events),
+        )
+
+
+def test_tp_report_rejects_forged_active_tokens_and_source_evidence() -> None:
+    report = build_tp_events(_validated())
+    event = report.events[0]
+    forged_invocation = replace(
+        event.invocations[0],
+        active_tokens=event.invocations[0].active_tokens + 1,
+    )
+    forged_event = replace(
+        event,
+        invocations=(forged_invocation, *event.invocations[1:]),
+    )
+    with pytest.raises(ConfigError, match="active_tokens.*source evidence"):
+        replace(
+            report,
+            events=tuple(forged_event if item is event else item for item in report.events),
+        )
+
+    with pytest.raises(ConfigError, match="pipeline_layers.*canonical"):
+        replace(report.source_evidence, pipeline_layers=(2, 3))
+    other_series = _validated(
+        workload=WorkloadConfig(batch=4, prompt=9, generate=3)
+    ).series
+    with pytest.raises(ConfigError, match="series.*workload"):
+        replace(report.source_evidence, series=other_series)
+
+
+def _uniform_summary(*, steps=2, tp=2, profile="allreduce"):
+    return tp_events_for_uniform_decode(
+        layers=3,
+        batch=4,
+        steps=steps,
+        hidden_size=16,
+        element_bytes=2,
+        tp=tp,
+        profile=profile,
+    )
+
+
+def test_uniform_tp_decode_returns_self_validating_summary() -> None:
+    summary = _uniform_summary(profile="reduce_scatter_allgather")
+
+    assert type(summary).__name__ == "UniformTPDecodeSummary"
+    assert (
+        summary.layers,
+        summary.batch,
+        summary.steps,
+        summary.hidden_size,
+        summary.element_bytes,
+        summary.tp,
+        summary.profile,
+    ) == (3, 4, 2, 16, 2, 2, "reduce_scatter_allgather")
+    assert len(summary.events) == 4
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"layers": 4},
+        {"batch": 5},
+        {"steps": 3},
+        {"hidden_size": 32},
+        {"element_bytes": 4},
+        {"tp": 4},
+        {"profile": "reduce_scatter_allgather"},
+    ],
+)
+def test_uniform_tp_decode_summary_rejects_retained_input_forge(changes) -> None:
+    with pytest.raises(ConfigError, match="uniform TP decode"):
+        replace(_uniform_summary(), **changes)
+
+
+@pytest.mark.parametrize("mutation", ["empty", "missing", "duplicate"])
+def test_uniform_tp_decode_summary_rejects_family_mutations(mutation) -> None:
+    summary = _uniform_summary()
+    if mutation == "empty":
+        events = ()
+    elif mutation == "missing":
+        events = summary.events[:-1]
+    else:
+        events = (*summary.events, summary.events[-1])
+    with pytest.raises(ConfigError, match="uniform TP decode event signatures"):
+        replace(summary, events=events)
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate"])
+def test_uniform_tp_decode_summary_rejects_invocation_mutations(mutation) -> None:
+    summary = _uniform_summary()
+    event = summary.events[0]
+    invocations = event.invocations
+    forged_invocations = (
+        invocations[:-1]
+        if mutation == "missing"
+        else (*invocations, invocations[-1])
+    )
+    forged_event = replace(event, invocations=forged_invocations)
+    with pytest.raises(ConfigError, match="uniform TP decode invocations"):
+        replace(summary, events=(forged_event, *summary.events[1:]))
+
+
+def test_uniform_tp_decode_zero_cases_require_empty_events() -> None:
+    active = _uniform_summary()
+    tp_one = _uniform_summary(tp=1)
+    zero_steps = _uniform_summary(steps=0)
+    assert tp_one.events == zero_steps.events == ()
+
+    with pytest.raises(ConfigError, match="uniform TP decode event signatures"):
+        replace(tp_one, events=active.events)
+    with pytest.raises(ConfigError, match="uniform TP decode event signatures"):
+        replace(zero_steps, events=active.events)
+
+
+def test_uniform_tp_decode_rejects_padded_traffic() -> None:
+    summary = tp_events_for_uniform_decode(
+        layers=1,
+        batch=1,
+        steps=1,
+        hidden_size=6,
+        element_bytes=2,
+        tp=2,
+    )
+    padded_events = tuple(
+        replace(
+            event,
+            invocations=tuple(
+                replace(
+                    invocation,
+                    element_count=5,
+                    traffic=ring_allreduce(5, invocation.element_bytes, summary.tp, True),
+                )
+                for invocation in event.invocations
+            ),
+        )
+        for event in summary.events
+    )
+
+    with pytest.raises(ConfigError, match="uniform TP decode.*unpadded"):
+        replace(summary, hidden_size=5, events=padded_events)
+
+
+def test_uniform_tp_decode_exposes_compatible_derived_properties() -> None:
+    summary = _uniform_summary()
+
+    assert summary.cluster_launch_count == summary.launch_count
+    assert summary.send_bytes_by_pipeline_stage == (summary.send_bytes_per_rank,)
+    assert summary.recv_bytes_by_pipeline_stage == (summary.recv_bytes_per_rank,)
+    assert summary.one_group_aggregate_received_bytes == sum(
+        event.one_group_aggregate_received_bytes for event in summary.events
+    )
+    assert summary.cluster_aggregate_received_bytes == sum(
+        event.cluster_aggregate_received_bytes for event in summary.events
+    )

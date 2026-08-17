@@ -41,12 +41,14 @@ from .paging import (
     calculate_kv_report,
 )
 from .parallelism import (
+    EventSourceEvidence,
     PDTransferEvent,
     PDTransferReport,
     ParallelCommunicationEvent,
     ParallelEventBundle,
     ParallelEventInvocation,
     ParallelEventReport,
+    UniformTPDecodeSummary,
     build_cp_events,
     build_ep_events,
     build_parallel_events,
@@ -60,6 +62,7 @@ from .workload import WorkloadSeries, build_workload_series
 
 __all__ = [
     "CollectiveTraffic",
+    "EventSourceEvidence",
     "KVLayout",
     "KVByteBreakdown",
     "KVCapacity",
@@ -72,6 +75,7 @@ __all__ = [
     "ParallelEventBundle",
     "ParallelEventInvocation",
     "ParallelEventReport",
+    "UniformTPDecodeSummary",
     "RankCoord",
     "RankBudget",
     "RankKVRow",

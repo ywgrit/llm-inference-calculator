@@ -7,6 +7,7 @@ from kvcalc.core import (
     build_parallel_events,
     build_pd_events,
     calculate_kv_report,
+    p2p,
     validate_configuration,
 )
 from kvcalc.domain.model import (
@@ -247,7 +248,7 @@ def test_pd_gateway_rejects_undersized_or_overlapping_node_lists(source, destina
         _validated(source=source, destination=destination)
 
 
-def test_compose_returns_all_immutable_reports_and_computes_pd_input_once(monkeypatch) -> None:
+def test_compose_returns_all_immutable_reports_and_revalidates_pd_rows(monkeypatch) -> None:
     import kvcalc.core.parallelism as parallelism
 
     validated = _validated()
@@ -270,7 +271,8 @@ def test_compose_returns_all_immutable_reports_and_computes_pd_input_once(monkey
     assert bundle.parallel == validated.parallel
     assert bundle.topology == validated.topology
     assert len(bundle.pd.events) == validated.parallel.required_gpus
-    assert calls == 1
+    # One build input plus one independent public-report proof from source evidence.
+    assert calls == 2
 
 
 def test_pd_mode_evidence_report_config_and_bundle_topology_cannot_diverge() -> None:
@@ -309,16 +311,14 @@ def test_bundle_rejects_insufficient_or_out_of_range_topology_evidence() -> None
         )
         for event in bundle.pd.events
     )
-    forged_report = replace(
-        bundle.pd,
-        events=forged_events,
-        source_nodes=source_nodes,
-        destination_nodes=destination_nodes,
-        pd_config=forged_config,
-    )
-    forged_topology = replace(bundle.topology, pd=forged_config)
-    with pytest.raises(ConfigError, match="PD node ids.*topology.nodes"):
-        replace(bundle, pd=forged_report, topology=forged_topology)
+    with pytest.raises(ConfigError, match="PD config.*source evidence topology"):
+        replace(
+            bundle.pd,
+            events=forged_events,
+            source_nodes=source_nodes,
+            destination_nodes=destination_nodes,
+            pd_config=forged_config,
+        )
 
 
 def test_bundle_rejects_pd_report_from_different_parallel_lattice() -> None:
@@ -358,3 +358,54 @@ def test_bundle_rejects_pd_report_from_different_parallel_lattice() -> None:
         replace(replica_two_tp, parallel=bundle.parallel)
     with pytest.raises(ConfigError, match="TP report parallel.*bundle parallel"):
         replace(bundle, tp=replica_two_tp)
+
+
+def test_pd_report_rebuilds_every_canonical_prompt_byte_row() -> None:
+    validated = _validated()
+    report = build_pd_events(validated, calculate_kv_report(validated))
+    assert report.source_evidence.model == validated.model
+    assert report.source_evidence.workload == validated.workload
+
+    with pytest.raises(ConfigError, match="canonical rank rows"):
+        replace(report, events=report.events[:-1])
+    with pytest.raises(ConfigError, match="canonical rank rows"):
+        replace(report, events=(*report.events, report.events[-1]))
+
+    event = report.events[0]
+    delta = 64
+    forged_payload = event.payload_bytes + delta
+    forged_event = replace(
+        event,
+        effective_prompt_bytes=event.effective_prompt_bytes + delta,
+        allocated_prompt_bytes=event.allocated_prompt_bytes + delta,
+        payload_bytes=forged_payload,
+        traffic=p2p(forged_payload, 1),
+    )
+    with pytest.raises(ConfigError, match="prompt byte evidence"):
+        replace(report, events=(forged_event, *report.events[1:]))
+
+
+@pytest.mark.parametrize("dimension", ["tp", "pp", "ep", "cp", "pd"])
+@pytest.mark.parametrize("different_source", ["model", "workload"])
+def test_bundle_rejects_each_report_from_different_source_evidence(
+    dimension,
+    different_source,
+) -> None:
+    validated = _validated()
+    bundle = build_parallel_events(validated)
+    if different_source == "model":
+        other_model = replace(validated.model, hidden_size=32, head_dim=8)
+        other_workload = validated.workload
+    else:
+        other_model = validated.model
+        other_workload = replace(validated.workload, prompt=7)
+    other = validate_configuration(
+        other_model,
+        other_workload,
+        validated.parallel,
+        validated.topology,
+    )
+    other_bundle = build_parallel_events(other)
+
+    with pytest.raises(ConfigError, match="source evidence"):
+        replace(bundle, **{dimension: getattr(other_bundle, dimension)})
