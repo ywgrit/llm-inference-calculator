@@ -206,6 +206,10 @@ class Invocation:
     inputs: Mapping[str, object] = field(default_factory=dict)
     outputs: Mapping[str, object] = field(default_factory=dict)
     provenance: tuple[str, ...] = field(default_factory=tuple)
+    phase: str | None = None
+    index: int | None = None
+    active_requests: int | None = None
+    active_tokens: int | None = None
 
     def __post_init__(self) -> None:
         _nonempty_text(self.id, "invocation id")
@@ -216,6 +220,14 @@ class Invocation:
         for value in provenance:
             _nonempty_text(value, "provenance")
         object.__setattr__(self, "provenance", provenance)
+        if self.phase is not None and self.phase not in ("prefill", "decode"):
+            raise ConfigError("phase must be 'prefill' or 'decode'.")
+        for field_name, minimum in (("index", 0), ("active_requests", 1), ("active_tokens", 1)):
+            value = getattr(self, field_name)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < minimum
+            ):
+                raise ConfigError(f"{field_name} must be an integer greater than or equal to {minimum}.")
 
 
 @dataclass(frozen=True)
