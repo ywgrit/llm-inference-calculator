@@ -191,6 +191,16 @@ def test_cp_is_strictly_prefill_only_and_requires_each_prompt_length_to_be_divis
             workload=WorkloadConfig(batch=2, prompt=8, generate=2),
             parallel=ParallelConfig(cp=2),
         )
+    with pytest.raises(ConfigError, match="reservation_lengths.*divisible.*cp"):
+        validate(
+            workload=WorkloadConfig(
+                batch=2,
+                prompt=8,
+                generate=1,
+                observation="returned_outputs",
+            ),
+            parallel=ParallelConfig(cp=2),
+        )
 
 
 def test_supplied_series_controls_the_cp_decode_check():

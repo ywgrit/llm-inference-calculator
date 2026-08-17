@@ -478,7 +478,11 @@ class KVCapacity:
     overage_bytes: int
     per_rank: tuple[RankBudget, ...]
     batch_step: int
+    current_batch: int
     max_uniform_batch: int | None
+    max_candidate_worst_allocated_bytes: int | None
+    next_candidate_batch: int | None
+    next_candidate_worst_allocated_bytes: int | None
 
     def __post_init__(self) -> None:
         for field_name in (
@@ -507,11 +511,10 @@ class KVCapacity:
             raise ConfigError("per_rank coordinates must be unique.")
         if linear_ranks != tuple(range(len(rows))) or coordinates != _canonical_coordinates(coordinates):
             raise ConfigError("per_rank rows must follow the canonical TP-fastest rank lattice.")
-        if self.max_uniform_batch is not None:
-            _nonnegative_integer(self.max_uniform_batch, "max_uniform_batch")
         _positive_integer(self.batch_step, "batch_step")
-        if self.max_uniform_batch is not None and self.max_uniform_batch % self.batch_step:
-            raise ConfigError("max_uniform_batch must be a multiple of batch_step.")
+        _positive_integer(self.current_batch, "current_batch")
+        if self.current_batch % self.batch_step:
+            raise ConfigError("current_batch must be a multiple of batch_step.")
         worst = min(rows, key=lambda row: (-row.allocated_bytes, row.linear_rank))
         if (
             self.worst_rank_linear_rank != worst.linear_rank
@@ -528,6 +531,50 @@ class KVCapacity:
         expected_overage = max(worst.allocated_bytes - self.budget_bytes, 0)
         if self.headroom_bytes != expected_headroom or self.overage_bytes != expected_overage:
             raise ConfigError("capacity headroom and overage must be based on the worst rank.")
+        boundary_fields = (
+            "max_candidate_worst_allocated_bytes",
+            "next_candidate_batch",
+            "next_candidate_worst_allocated_bytes",
+        )
+        if self.max_uniform_batch is None:
+            if any(getattr(self, field_name) is not None for field_name in boundary_fields):
+                raise ConfigError("non-uniform capacity must not carry uniform candidate evidence.")
+            return
+
+        _nonnegative_integer(self.max_uniform_batch, "max_uniform_batch")
+        for field_name in boundary_fields:
+            value = getattr(self, field_name)
+            _nonnegative_integer(value, field_name)
+        assert self.max_candidate_worst_allocated_bytes is not None
+        assert self.next_candidate_batch is not None
+        assert self.next_candidate_worst_allocated_bytes is not None
+        if self.max_uniform_batch % self.batch_step:
+            raise ConfigError("max_uniform_batch must be a multiple of batch_step.")
+        if self.next_candidate_batch != self.max_uniform_batch + self.batch_step:
+            raise ConfigError("next candidate batch must equal max_uniform_batch + batch_step.")
+        if self.max_uniform_batch == 0:
+            if self.max_candidate_worst_allocated_bytes != 0:
+                raise ConfigError("the zero maximum candidate must carry zero allocated bytes.")
+        elif self.max_candidate_worst_allocated_bytes <= 0:
+            raise ConfigError("a positive maximum candidate must carry positive allocated bytes.")
+        if self.max_candidate_worst_allocated_bytes > self.budget_bytes:
+            raise ConfigError("the maximum uniform candidate must fit the per-GPU budget.")
+        if self.next_candidate_worst_allocated_bytes <= self.budget_bytes:
+            raise ConfigError("the next uniform candidate must exceed the per-GPU budget.")
+        if self.fits and self.max_uniform_batch < self.current_batch:
+            raise ConfigError("a fitting current batch cannot exceed max_uniform_batch.")
+        if not self.fits and self.max_uniform_batch >= self.current_batch:
+            raise ConfigError("a non-fitting current batch must exceed max_uniform_batch.")
+        if (
+            self.max_candidate_worst_allocated_bytes * self.current_batch
+            != self.worst_rank_allocated_bytes * self.max_uniform_batch
+        ):
+            raise ConfigError("maximum uniform candidate evidence must scale from the current batch.")
+        if (
+            self.next_candidate_worst_allocated_bytes * self.current_batch
+            != self.worst_rank_allocated_bytes * self.next_candidate_batch
+        ):
+            raise ConfigError("next uniform candidate evidence must scale from the current batch.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -732,6 +779,8 @@ class KVPlacementReport:
                 raise ConfigError("capacity per_rank rows must match report rank rows.")
             if self.capacity.batch_step != self.parallel.ep:
                 raise ConfigError("capacity batch_step must equal parallel.ep.")
+            if self.capacity.current_batch != len(self.requests):
+                raise ConfigError("capacity current_batch must equal the report request count.")
 
 
 def _sum_breakdowns(values: Sequence[KVByteBreakdown] | object) -> KVByteBreakdown:
@@ -819,17 +868,9 @@ def calculate_kv_report(
             series.populated_lengths[index] - series.prompt_lengths[index]
             for index in owned
         )
-        # CP decode is excluded by the validation gateway. Reservation-only future
-        # tokens are assigned to CP0 so their physical total remains exact even for
-        # the returned-output G=1 boundary where no decode invocation exists.
         local_reservation_lengths = tuple(
-            local_prompt
-            + (
-                series.generation_lengths[index]
-                if parallel.cp == 1 or coord.cp == 0
-                else 0
-            )
-            for index, local_prompt in zip(owned, local_prompt_lengths, strict=True)
+            series.reservation_lengths[index] // parallel.cp
+            for index in owned
         )
         local_populated_lengths = tuple(
             prompt + generated
@@ -906,13 +947,7 @@ def calculate_kv_report(
                 for cp in range(parallel.cp)
             ),
             local_reservation_shard_lengths=tuple(
-                len(validated.context_sequence_ranges[index][cp])
-                + (
-                    reservation - prompt
-                    if parallel.cp == 1 or cp == 0
-                    else 0
-                )
-                for cp in range(parallel.cp)
+                reservation // parallel.cp for _cp in range(parallel.cp)
             ),
             allocated_tokens=sum(
                 breakdown.allocated_bytes for breakdown in request_physical[index]
@@ -1011,6 +1046,11 @@ def _build_capacity(
         for row in rows
     )
     worst_bytes = worst.bytes.allocated_bytes
+    boundary = (
+        _maximum_uniform_batch(validated)
+        if calculate_maximum and _is_uniform(validated)
+        else None
+    )
     return KVCapacity(
         budget_bytes=budget,
         worst_rank_linear_rank=worst.linear_rank,
@@ -1021,9 +1061,11 @@ def _build_capacity(
         overage_bytes=max(worst_bytes - budget, 0),
         per_rank=per_rank,
         batch_step=validated.parallel.ep,
-        max_uniform_batch=(
-            _maximum_uniform_batch(validated) if calculate_maximum and _is_uniform(validated) else None
-        ),
+        current_batch=len(validated.series.prompt_lengths),
+        max_uniform_batch=None if boundary is None else boundary[0],
+        max_candidate_worst_allocated_bytes=None if boundary is None else boundary[1],
+        next_candidate_batch=None if boundary is None else boundary[2],
+        next_candidate_worst_allocated_bytes=None if boundary is None else boundary[3],
     )
 
 
@@ -1032,12 +1074,19 @@ def _is_uniform(validated: ValidatedConfiguration) -> bool:
     return len(set(series.prompt_lengths)) == 1 and len(set(series.generation_lengths)) == 1
 
 
-def _maximum_uniform_batch(validated: ValidatedConfiguration) -> int:
-    """Find the greatest fitting global batch in exact EP-sized increments."""
+def _maximum_uniform_batch(
+    validated: ValidatedConfiguration,
+) -> tuple[int, int, int, int]:
+    """Return the greatest fitting batch and its exact first-failing boundary."""
 
     step = validated.parallel.ep
+    budget = validated.workload.per_gpu_kv_budget_bytes
+    assert budget is not None
+    evaluated: dict[int, int] = {}
 
-    def fits(batch: int) -> bool:
+    def worst_bytes(batch: int) -> int:
+        if batch in evaluated:
+            return evaluated[batch]
         candidate_workload = WorkloadConfig(
             batch=batch,
             prompt=validated.series.prompt_lengths[0],
@@ -1052,12 +1101,18 @@ def _maximum_uniform_batch(validated: ValidatedConfiguration) -> int:
             validated.parallel,
             validated.topology,
         )
-        return calculate_kv_report(candidate, calculate_capacity=False).worst_rank.bytes.allocated_bytes <= (
-            validated.workload.per_gpu_kv_budget_bytes or 0
-        )
+        result = calculate_kv_report(
+            candidate,
+            calculate_capacity=False,
+        ).worst_rank.bytes.allocated_bytes
+        evaluated[batch] = result
+        return result
+
+    def fits(batch: int) -> bool:
+        return worst_bytes(batch) <= budget
 
     if not fits(step):
-        return 0
+        return 0, 0, step, worst_bytes(step)
     lower_units = 1
     upper_units = 2
     while fits(upper_units * step):
@@ -1069,7 +1124,9 @@ def _maximum_uniform_batch(validated: ValidatedConfiguration) -> int:
             lower_units = middle_units
         else:
             upper_units = middle_units
-    return lower_units * step
+    maximum = lower_units * step
+    next_candidate = maximum + step
+    return maximum, worst_bytes(maximum), next_candidate, worst_bytes(next_candidate)
 
 
 __all__ = [

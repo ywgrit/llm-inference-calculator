@@ -142,6 +142,21 @@ def test_paging_occurs_per_request_after_strict_local_cp_sharding():
     assert [rank.allocated_tokens for rank in report.ranks] == [32, 32]
     assert [rank.bytes.allocated_bytes for rank in report.ranks] == [4_096, 4_096]
     assert report.cluster_bytes.page_waste_bytes == 4_096
+    assert report.requests[0].local_reservation_shard_lengths == (8, 8)
+
+
+def test_cp_rejects_a_nondivisible_future_reservation_before_paging():
+    with pytest.raises(ConfigError, match="reservation_lengths.*divisible.*cp"):
+        _report(
+            _standard_model(layers=1),
+            WorkloadConfig(
+                batch=1,
+                prompt=8,
+                generate=1,
+                observation="returned_outputs",
+            ),
+            ParallelConfig(cp=2),
+        )
 
 
 def test_uneven_pp_selects_the_largest_stage_as_worst_rank():
@@ -250,6 +265,46 @@ def test_max_uniform_batch_advances_in_ep_steps_via_exact_placement():
     assert report.capacity.overage_bytes == 0
     assert report.capacity.max_uniform_batch == 4
     assert report.capacity.max_uniform_batch % 2 == 0
+    assert report.capacity.current_batch == 2
+    assert report.capacity.max_candidate_worst_allocated_bytes == 256
+    assert report.capacity.next_candidate_batch == 6
+    assert report.capacity.next_candidate_worst_allocated_bytes == 384
+
+
+def test_capacity_rejects_forged_uniform_search_boundary_evidence():
+    report = _report(
+        _standard_model(layers=1, moe=True),
+        WorkloadConfig(batch=2, prompt=1, per_gpu_kv_budget_bytes=256),
+        ParallelConfig(ep=2),
+    )
+    capacity = report.capacity
+    assert capacity is not None
+
+    for forged_maximum in (0, 2, 6, 100):
+        with pytest.raises(ConfigError, match="uniform|candidate|current"):
+            replace(capacity, max_uniform_batch=forged_maximum)
+    for field_name, forged_value in (
+        ("max_candidate_worst_allocated_bytes", 128),
+        ("next_candidate_batch", 8),
+        ("next_candidate_worst_allocated_bytes", 256),
+        ("current_batch", 4),
+    ):
+        with pytest.raises(ConfigError, match="uniform|candidate|current"):
+            replace(capacity, **{field_name: forged_value})
+
+
+def test_zero_uniform_capacity_carries_exact_first_failing_boundary():
+    report = _report(
+        _standard_model(layers=1, moe=True),
+        WorkloadConfig(batch=2, prompt=1, per_gpu_kv_budget_bytes=127),
+        ParallelConfig(ep=2),
+    )
+
+    assert report.capacity is not None
+    assert report.capacity.max_uniform_batch == 0
+    assert report.capacity.max_candidate_worst_allocated_bytes == 0
+    assert report.capacity.next_candidate_batch == 2
+    assert report.capacity.next_candidate_worst_allocated_bytes == 128
 
 
 def test_public_report_is_deeply_immutable_exact_and_rejects_inconsistent_aggregates():
@@ -394,7 +449,7 @@ def test_report_cross_checks_parallel_lattice_cp_shards_and_ep_ownership():
 
     cp_report = _report(
         _standard_model(layers=1),
-        WorkloadConfig(batch=1, prompt=8, generate=1),
+        WorkloadConfig(batch=1, prompt=8),
         ParallelConfig(cp=2),
     )
     with pytest.raises(ConfigError, match="strict CP"):
@@ -402,14 +457,8 @@ def test_report_cross_checks_parallel_lattice_cp_shards_and_ep_ownership():
             cp_report.requests[0],
             local_prompt_shard_lengths=(3, 5),
             local_populated_shard_lengths=(3, 5),
-            local_reservation_shard_lengths=(4, 5),
+            local_reservation_shard_lengths=(3, 5),
         )
-    forged_cp_request = replace(
-        cp_report.requests[0],
-        local_reservation_shard_lengths=(4, 5),
-    )
-    with pytest.raises(ConfigError, match="request shard.*rank"):
-        replace(cp_report, requests=(forged_cp_request,))
 
     ep_report = _report(
         _standard_model(layers=1, moe=True),

@@ -164,10 +164,18 @@ def _validate_context_parallelism(
     if series.decode:
         raise ConfigError("decode with cp>1 is unsupported; CP is prefill-only in this release.")
     result = []
-    for length in series.prompt_lengths:
-        if length % parallel.cp:
+    for prompt_length, reservation_length in zip(
+        series.prompt_lengths,
+        series.reservation_lengths,
+        strict=True,
+    ):
+        if prompt_length % parallel.cp:
             raise ConfigError("every prompt_lengths entry must be divisible by cp for strict CP sharding.")
-        result.append(cp_sequence_ranges(length, parallel))
+        if reservation_length % parallel.cp:
+            raise ConfigError(
+                "every reservation_lengths entry must be divisible by cp for strict CP sharding."
+            )
+        result.append(cp_sequence_ranges(prompt_length, parallel))
     return tuple(result)
 
 
