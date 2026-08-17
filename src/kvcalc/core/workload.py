@@ -17,6 +17,7 @@ class WorkloadSeries:
     reservation_lengths: tuple[int, ...]
     prefill: tuple[Invocation, ...]
     decode: tuple[Invocation, ...]
+    observation: Literal["returned_outputs", "continuation_ready"] = "returned_outputs"
 
     def __post_init__(self) -> None:
         for field_name, minimum in (
@@ -36,6 +37,33 @@ class WorkloadSeries:
         for field_name in ("generation_lengths", "populated_lengths", "reservation_lengths"):
             if len(getattr(self, field_name)) != request_count:
                 raise ConfigError(f"{field_name} must contain one entry per request.")
+        if self.observation not in ("returned_outputs", "continuation_ready"):
+            raise ConfigError("observation must be 'returned_outputs' or 'continuation_ready'.")
+        expected_reservation = tuple(
+            prompt + generation
+            for prompt, generation in zip(
+                self.prompt_lengths,
+                self.generation_lengths,
+                strict=True,
+            )
+        )
+        if self.reservation_lengths != expected_reservation:
+            raise ConfigError("reservation_lengths must equal prompt_lengths + generation_lengths.")
+        expected_populated = tuple(
+            prompt
+            + (
+                generation
+                if self.observation == "continuation_ready"
+                else max(generation - 1, 0)
+            )
+            for prompt, generation in zip(
+                self.prompt_lengths,
+                self.generation_lengths,
+                strict=True,
+            )
+        )
+        if self.populated_lengths != expected_populated:
+            raise ConfigError("populated_lengths must match prompt/generation lengths and observation.")
         for field_name, allow_empty in (("prefill", False), ("decode", True)):
             values = getattr(self, field_name)
             if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
@@ -244,6 +272,16 @@ def _config_from_direct_arguments(
     active_batch_trace: Sequence[int] | None,
     observation: Literal["returned_outputs", "continuation_ready"] | None,
 ) -> WorkloadConfig:
+    for field_name, values in (
+        ("prompt_lengths", prompt_lengths),
+        ("generation_lengths", generation_lengths),
+    ):
+        if values is None:
+            continue
+        if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+            raise ConfigError(f"{field_name} must be a non-string sequence.")
+        if not values:
+            raise ConfigError(f"{field_name} must not be empty when provided.")
     length_source = prompt_lengths if prompt_lengths is not None else generation_lengths
     if batch is None:
         if length_source is None:
@@ -308,6 +346,7 @@ def _build_series(config: WorkloadConfig) -> WorkloadSeries:
         reservation_lengths=reservation_lengths,
         prefill=prefill,
         decode=decode,
+        observation=config.observation,
     )
 
 

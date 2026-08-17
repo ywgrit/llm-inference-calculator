@@ -226,3 +226,36 @@ def test_workload_series_reports_config_error_for_forged_non_mapping_inputs():
 
     with pytest.raises(ConfigError, match="decode.*inputs.*mapping"):
         replace(series, decode=(forged_decode,))
+
+
+@pytest.mark.parametrize("invalid", [1, "8", []])
+@pytest.mark.parametrize("field_name", ["prompt_lengths", "generation_lengths"])
+def test_direct_builder_rejects_non_sequence_or_empty_request_lengths(field_name, invalid):
+    with pytest.raises(ConfigError, match=field_name):
+        build_workload_series(batch=1, prompt=8, **{field_name: invalid})
+
+
+@pytest.mark.parametrize("invalid_populated", [(7,), (8,)])
+def test_workload_series_rejects_populated_lengths_that_do_not_match_observation(invalid_populated):
+    series = build_workload_series(batch=1, prompt=8, generate=2)
+
+    with pytest.raises(ConfigError, match="populated_lengths.*observation"):
+        replace(series, populated_lengths=invalid_populated)
+
+
+def test_workload_series_rejects_reservation_lengths_that_do_not_match_generation():
+    series = build_workload_series(batch=1, prompt=8, generate=2)
+
+    with pytest.raises(ConfigError, match="reservation_lengths.*prompt.*generation"):
+        replace(series, reservation_lengths=(9,))
+
+
+def test_workload_series_exposes_the_observation_used_for_length_math():
+    series = build_workload_series(
+        batch=1,
+        prompt=8,
+        generate=2,
+        observation="continuation_ready",
+    )
+
+    assert getattr(series, "observation", None) == "continuation_ready"

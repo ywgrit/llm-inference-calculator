@@ -17,6 +17,7 @@ from kvcalc.domain.model import (
 from .placement import (
     RankCoord,
     cp_sequence_ranges,
+    ep_request_owners,
     ep_request_ranges,
     iter_rank_coords,
     pipeline_layer_allocation,
@@ -57,7 +58,10 @@ def validate_configuration(
         reservation_lengths=series.reservation_lengths,
         prefill=series.prefill,
         decode=series.decode,
+        observation=series.observation,
     )
+    if workload_series.observation != expected_series.observation:
+        raise ConfigError("series and workload observation must agree; rebuild the series from workload.")
     request_fields = (
         "prompt_lengths",
         "generation_lengths",
@@ -102,11 +106,17 @@ def _validate_expert_parallelism(
         raise ConfigError("dense models require ep=1; use a MoE model for expert parallelism.")
 
     request_ranges = ep_request_ranges(len(series.prompt_lengths), parallel)
-    prefill_counts = tuple(sum(series.prompt_lengths[index] for index in owned) for owned in request_ranges)
-    if len(set(prefill_counts)) != 1:
-        raise ConfigError(
-            "prefill active-token sums must be equal across ep ranks; use uniform request lengths."
-        )
+    request_owners = ep_request_owners(len(series.prompt_lengths), parallel)
+    for invocation in series.prefill:
+        prefill_counts = [0] * parallel.ep
+        for request_index in invocation.inputs["active_request_indices"]:
+            owner = request_owners[request_index]
+            prefill_counts[owner] += series.prompt_lengths[request_index]
+        if len(set(prefill_counts)) != 1:
+            raise ConfigError(
+                "each prefill invocation must have equal active-token sums across ep ranks; "
+                "rebalance every microbatch."
+            )
 
     for invocation in series.decode:
         active_indices = invocation.inputs.get("active_request_indices")
@@ -115,7 +125,9 @@ def _validate_expert_parallelism(
                 "active_batch_trace does not provide request ownership, so equal decode counts "
                 "across ep ranks cannot be verified; use per-request generation_lengths."
             )
-        counts = tuple(sum(index in owned for index in active_indices) for owned in request_ranges)
+        counts = [0] * parallel.ep
+        for request_index in active_indices:
+            counts[request_owners[request_index]] += 1
         if len(set(counts)) != 1:
             raise ConfigError(
                 "decode active-token counts must be equal across ep ranks; reorder or use a uniform "

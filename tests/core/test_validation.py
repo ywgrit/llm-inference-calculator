@@ -108,6 +108,38 @@ def test_moe_ep_requires_divisible_batch_and_balanced_prefill_tokens():
         validate(model=moe_model(), workload=workload, parallel=ParallelConfig(ep=2))
 
 
+def test_moe_ep_requires_each_prefill_invocation_to_be_balanced():
+    workload = WorkloadConfig(batch=4, prompt=8)
+    series = build_workload_series(workload)
+    first = replace(
+        series.prefill[0],
+        id="workload.prefill.0",
+        name="Prefill invocation 0",
+        index=0,
+        active_requests=2,
+        active_tokens=16,
+        inputs={"active_request_indices": (0, 1)},
+    )
+    second = replace(
+        series.prefill[0],
+        id="workload.prefill.1",
+        name="Prefill invocation 1",
+        index=1,
+        active_requests=2,
+        active_tokens=16,
+        inputs={"active_request_indices": (2, 3)},
+    )
+    split_series = replace(series, prefill=(first, second))
+
+    with pytest.raises(ConfigError, match="prefill invocation.*equal.*ep"):
+        validate(
+            model=moe_model(),
+            workload=workload,
+            parallel=ParallelConfig(ep=2),
+            series=split_series,
+        )
+
+
 def test_moe_ep_rejects_unequal_decode_ownership_without_padding_and_accepts_equal_ownership():
     unequal = WorkloadConfig(batch=4, prompt=8, generation_lengths=(3, 3, 1, 1))
     with pytest.raises(ConfigError, match="decode.*equal.*ep.*padding"):
@@ -174,6 +206,19 @@ def test_supplied_series_request_lengths_must_match_the_workload():
     series = build_workload_series(batch=1, prompt=8, generate=0)
 
     with pytest.raises(ConfigError, match="series.*workload.*request lengths"):
+        validate(workload=workload, series=series)
+
+
+def test_supplied_series_observation_must_match_the_workload_even_when_lengths_match():
+    workload = WorkloadConfig(batch=2, prompt=8, generate=0, observation="returned_outputs")
+    series = build_workload_series(
+        batch=2,
+        prompt=8,
+        generate=0,
+        observation="continuation_ready",
+    )
+
+    with pytest.raises(ConfigError, match="series.*workload.*observation"):
         validate(workload=workload, series=series)
 
 
