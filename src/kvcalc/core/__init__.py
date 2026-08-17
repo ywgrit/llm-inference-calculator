@@ -2,6 +2,7 @@
 
 from .collectives import (
     CollectiveTraffic,
+    MessageSemantics,
     p2p,
     ring_allgather,
     ring_allreduce,
@@ -48,6 +49,7 @@ __all__ = [
     "KVByteBreakdown",
     "KVCapacity",
     "KVPlacementReport",
+    "MessageSemantics",
     "PageAllocation",
     "RankCoord",
     "RankBudget",

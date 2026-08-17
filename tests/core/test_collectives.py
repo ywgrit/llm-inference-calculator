@@ -4,6 +4,7 @@ import pytest
 
 from kvcalc.core import (
     CollectiveTraffic,
+    MessageSemantics,
     p2p,
     ring_allgather,
     ring_allreduce,
@@ -104,6 +105,73 @@ def test_p2p_counts_one_sender_and_one_receiver() -> None:
     assert traffic.aggregate_injected_bytes == 12
     assert traffic.aggregate_received_bytes == 12
     assert traffic.steps == 1
+
+
+@pytest.mark.parametrize(
+    ("factory", "args", "expected_semantics", "expected_definitions"),
+    [
+        (
+            ring_allreduce,
+            (8, 2, 4),
+            MessageSemantics.PER_RANK_FULL_INPUT_OUTPUT_TENSOR,
+            ("each rank full input/output tensor",),
+        ),
+        (
+            ring_allgather,
+            (8, 2, 4),
+            MessageSemantics.FINAL_GATHERED_OUTPUT,
+            ("final gathered output", "initial chunk per rank = M / P"),
+        ),
+        (
+            ring_reducescatter,
+            (8, 2, 4),
+            MessageSemantics.FULL_INPUT_TENSOR,
+            ("full input tensor", "output chunk per rank = M / P"),
+        ),
+        (
+            uniform_pairwise_alltoall,
+            (8, 2, 4),
+            MessageSemantics.PER_RANK_FULL_OUTGOING_BUFFER,
+            ("full outgoing buffer", "including local destination"),
+        ),
+        (
+            p2p,
+            (8, 2),
+            MessageSemantics.SENDER_PAYLOAD,
+            ("sender payload",),
+        ),
+    ],
+)
+def test_message_semantics_are_primitive_specific_and_auditable(
+    factory,
+    args,
+    expected_semantics,
+    expected_definitions,
+) -> None:
+    traffic = factory(*args)
+    audit_text = " ".join((traffic.formula, traffic.substitution, *traffic.assumptions))
+
+    assert traffic.message_semantics is expected_semantics
+    assert expected_semantics.value in traffic.formula
+    assert expected_semantics.value in traffic.substitution
+    assert expected_semantics.value in " ".join(traffic.assumptions)
+    assert all(definition in audit_text for definition in expected_definitions)
+
+
+def test_alltoall_audit_exposes_local_destination_traffic_convention() -> None:
+    traffic = uniform_pairwise_alltoall(elements=8, element_bytes=2, ranks=4)
+    audit_text = " ".join((traffic.formula, traffic.substitution, *traffic.assumptions))
+
+    assert "local destination" in audit_text
+    assert "M / P" in audit_text
+    assert "not injected" in audit_text
+
+
+def test_public_constructor_rejects_primitive_semantics_mismatch() -> None:
+    traffic = ring_allreduce(elements=8, element_bytes=2, ranks=4)
+
+    with pytest.raises(ConfigError, match="message_semantics"):
+        replace(traffic, message_semantics=MessageSemantics.FINAL_GATHERED_OUTPUT)
 
 
 def test_empty_payload_policy_is_explicit() -> None:

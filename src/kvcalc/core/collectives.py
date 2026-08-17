@@ -1,13 +1,14 @@
 """Exact algorithmic byte traffic for supported communication primitives.
 
-Collective ``message_bytes`` is the final logical message size seen by the
-selected algorithm, including explicit padding.  ``input_elements`` retains
-the unpadded tensor size so padding is always visible in the result.
+The meaning of ``message_bytes`` is primitive-specific and recorded by
+``message_semantics``.  ``input_elements`` retains the unpadded tensor size so
+padding is always visible in the result.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum
 from typing import Literal, Sequence
 
 from kvcalc.domain.model import ConfigError
@@ -17,6 +18,19 @@ from kvcalc.domain.results import ResultClass
 Primitive = Literal["allreduce", "allgather", "reducescatter", "alltoall", "p2p"]
 Algorithm = Literal["ring", "pairwise", "direct"]
 
+
+class MessageSemantics(str, Enum):
+    """Stable identifiers defining what ``M`` means in a traffic formula."""
+
+    PER_RANK_FULL_INPUT_OUTPUT_TENSOR = "per_rank_full_input_output_tensor"
+    FINAL_GATHERED_OUTPUT = "final_gathered_output"
+    FULL_INPUT_TENSOR = "full_input_tensor"
+    PER_RANK_FULL_OUTGOING_BUFFER = (
+        "per_rank_full_outgoing_buffer_including_local_destination"
+    )
+    SENDER_PAYLOAD = "sender_payload"
+
+
 _ONE_PHASE_PRIMITIVES = frozenset({"allgather", "reducescatter", "alltoall"})
 _ALGORITHM_BY_PRIMITIVE = {
     "allreduce": "ring",
@@ -25,18 +39,16 @@ _ALGORITHM_BY_PRIMITIVE = {
     "alltoall": "pairwise",
     "p2p": "direct",
 }
-_COLLECTIVE_ASSUMPTIONS = (
-    "M is the final collective logical message size after explicit padding.",
-    "All participating ranks use equal-sized chunks.",
-    "An empty payload retains nominal collective steps when ranks is greater than one.",
-)
+_MESSAGE_SEMANTICS_BY_PRIMITIVE = {
+    "allreduce": MessageSemantics.PER_RANK_FULL_INPUT_OUTPUT_TENSOR,
+    "allgather": MessageSemantics.FINAL_GATHERED_OUTPUT,
+    "reducescatter": MessageSemantics.FULL_INPUT_TENSOR,
+    "alltoall": MessageSemantics.PER_RANK_FULL_OUTGOING_BUFFER,
+    "p2p": MessageSemantics.SENDER_PAYLOAD,
+}
 _COLLECTIVE_BOUNDARIES = (
     "Counts payload bytes injected into and received from the network.",
     "Excludes protocol headers, synchronization, retries, topology, overlap, and time.",
-)
-_P2P_ASSUMPTIONS = (
-    "Exactly one sender transfers the complete message to exactly one receiver.",
-    "An empty payload performs no transfer step.",
 )
 _P2P_BOUNDARIES = (
     "Counts payload bytes only.",
@@ -50,6 +62,7 @@ class CollectiveTraffic:
 
     primitive: Primitive
     algorithm: Algorithm
+    message_semantics: MessageSemantics
     ranks: int
     input_elements: int
     padded_elements: int
@@ -75,6 +88,11 @@ class CollectiveTraffic:
         if self.algorithm != expected_algorithm:
             raise ConfigError(
                 f"algorithm must be {expected_algorithm!r} for primitive {self.primitive!r}."
+            )
+        expected_semantics = _MESSAGE_SEMANTICS_BY_PRIMITIVE[self.primitive]
+        if self.message_semantics is not expected_semantics:
+            raise ConfigError(
+                "message_semantics is inconsistent with the selected primitive."
             )
         if self.result_class is not ResultClass.EXACT:
             raise ConfigError("result_class must be ResultClass.EXACT for collective traffic.")
@@ -110,6 +128,7 @@ class CollectiveTraffic:
         expected_formula, expected_substitution = _audit_text(
             self.primitive,
             algorithm=self.algorithm,
+            message_semantics=self.message_semantics,
             ranks=self.ranks,
             message_bytes=expected["message_bytes"],
             chunk_bytes=expected["chunk_bytes"],
@@ -131,9 +150,7 @@ class CollectiveTraffic:
         if self.substitution != expected_substitution:
             raise ConfigError("substitution is inconsistent with the traffic fields.")
 
-        expected_assumptions = (
-            _P2P_ASSUMPTIONS if self.primitive == "p2p" else _COLLECTIVE_ASSUMPTIONS
-        )
+        expected_assumptions = _assumptions(self.primitive, self.message_semantics)
         expected_boundaries = (
             _P2P_BOUNDARIES if self.primitive == "p2p" else _COLLECTIVE_BOUNDARIES
         )
@@ -171,7 +188,7 @@ def ring_reducescatter(
     ranks: int,
     pad: bool = False,
 ) -> CollectiveTraffic:
-    """Return ring ReduceScatter traffic where elements describes the final message."""
+    """Return ring ReduceScatter traffic where elements describes the full input."""
 
     return _collective("reducescatter", elements, element_bytes, ranks, pad)
 
@@ -210,7 +227,7 @@ def p2p(elements: int, element_bytes: int) -> CollectiveTraffic:
         input_elements=elements,
         padded_elements=elements,
         element_bytes=element_bytes,
-        assumptions=_P2P_ASSUMPTIONS,
+        assumptions=_assumptions("p2p", MessageSemantics.SENDER_PAYLOAD),
         boundaries=_P2P_BOUNDARIES,
         fields=fields,
     )
@@ -245,7 +262,7 @@ def _collective(
         input_elements=elements,
         padded_elements=padded_elements,
         element_bytes=element_bytes,
-        assumptions=_COLLECTIVE_ASSUMPTIONS,
+        assumptions=_assumptions(primitive, _MESSAGE_SEMANTICS_BY_PRIMITIVE[primitive]),
         boundaries=_COLLECTIVE_BOUNDARIES,
         fields=fields,
     )
@@ -263,9 +280,11 @@ def _build_traffic(
     boundaries: tuple[str, ...],
     fields: dict[str, int],
 ) -> CollectiveTraffic:
+    message_semantics = _MESSAGE_SEMANTICS_BY_PRIMITIVE[primitive]
     formula, substitution = _audit_text(
         primitive,
         algorithm=algorithm,
+        message_semantics=message_semantics,
         ranks=ranks,
         message_bytes=fields["message_bytes"],
         chunk_bytes=fields["chunk_bytes"],
@@ -276,6 +295,7 @@ def _build_traffic(
     return CollectiveTraffic(
         primitive=primitive,
         algorithm=algorithm,
+        message_semantics=message_semantics,
         ranks=ranks,
         input_elements=input_elements,
         padded_elements=padded_elements,
@@ -373,6 +393,7 @@ def _audit_text(
     primitive: Primitive,
     *,
     algorithm: Algorithm,
+    message_semantics: MessageSemantics,
     ranks: int,
     message_bytes: int,
     chunk_bytes: int,
@@ -395,13 +416,52 @@ def _audit_text(
             "send_per_rank = recv_per_rank = M; aggregate = M; "
             "steps = 1 when M > 0 else 0"
         )
-    formula = f"{algorithm} {primitive}: {expression}"
+    message_definition = _message_definition(primitive, message_semantics)
+    formula = f"{algorithm} {primitive}: {message_definition}; {expression}"
     substitution = (
-        f"P={ranks}, M={message_bytes}, chunk={chunk_bytes}, "
+        f"message_semantics={message_semantics.value}, P={ranks}, M={message_bytes}, "
+        f"chunk={chunk_bytes}, "
         f"send_per_rank={send_bytes_per_rank}, aggregate={aggregate_injected_bytes}, "
         f"steps={steps}"
     )
     return formula, substitution
+
+
+def _message_definition(
+    primitive: Primitive,
+    message_semantics: MessageSemantics,
+) -> str:
+    prefix = f"M[{message_semantics.value}]"
+    if primitive == "allreduce":
+        return f"{prefix} = each rank full input/output tensor bytes after padding"
+    if primitive == "allgather":
+        return f"{prefix} = final gathered output bytes; initial chunk per rank = M / P"
+    if primitive == "reducescatter":
+        return f"{prefix} = full input tensor bytes; output chunk per rank = M / P"
+    if primitive == "alltoall":
+        return (
+            f"{prefix} = each rank full outgoing buffer bytes including local destination; "
+            "local M / P is not injected into the network"
+        )
+    return f"{prefix} = sender payload bytes"
+
+
+def _assumptions(
+    primitive: Primitive,
+    message_semantics: MessageSemantics,
+) -> tuple[str, ...]:
+    message_definition = _message_definition(primitive, message_semantics)
+    if primitive == "p2p":
+        return (
+            f"message_semantics={message_semantics.value}: {message_definition}.",
+            "Exactly one sender transfers M to exactly one receiver.",
+            "An empty payload performs no transfer step.",
+        )
+    return (
+        f"message_semantics={message_semantics.value}: {message_definition}.",
+        "All participating ranks use equal-sized chunks.",
+        "An empty payload retains nominal collective steps when ranks is greater than one.",
+    )
 
 
 def _require_int(value: object, field_name: str, *, minimum: int) -> int:
@@ -425,6 +485,7 @@ def _text_sequence(value: object, field_name: str) -> tuple[str, ...]:
 __all__ = [
     "Algorithm",
     "CollectiveTraffic",
+    "MessageSemantics",
     "Primitive",
     "p2p",
     "ring_allgather",
