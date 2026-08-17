@@ -1,0 +1,51 @@
+from __future__ import annotations
+
+import importlib
+import sys
+
+
+def test_web_module_import_has_no_streamlit_or_server_side_effect(monkeypatch) -> None:
+    sys.modules.pop("kvcalc.web", None)
+    monkeypatch.setitem(sys.modules, "streamlit", None)
+
+    web = importlib.import_module("kvcalc.web")
+
+    assert callable(web.main)
+    assert callable(web.launch)
+    assert "streamlit" not in web.__dict__
+
+
+def test_build_report_delegates_to_core_analyze(monkeypatch) -> None:
+    from kvcalc import web
+
+    captured: dict[str, object] = {}
+    marker = object()
+
+    def fake_analyze(model, workload, parallel, topology):
+        captured.update(model=model, workload=workload, parallel=parallel, topology=topology)
+        return marker
+
+    monkeypatch.setattr(web, "analyze", fake_analyze)
+
+    result = web.build_report(
+        model_id="deepseek-v3",
+        hardware_id="h100-sxm-ndr400",
+        batch=2,
+        prompt=128,
+        generate=32,
+        block_size=16,
+        tp=2,
+        pp=1,
+        ep=2,
+        cp=1,
+        replicas=1,
+        cache_mode="naive",
+        nodes=2,
+    )
+
+    assert result is marker
+    assert captured["model"].name == "deepseek-v3"
+    assert captured["model"].attention.cache_mode == "naive"
+    assert captured["workload"].batch == 2
+    assert captured["parallel"].tp == 2
+    assert captured["topology"].nodes == 2

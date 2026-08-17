@@ -15,6 +15,7 @@ web = ["streamlit>=1.40"]
 
 [project.scripts]
 kvcalc = "kvcalc.cli:main"
+kvcalc-web = "kvcalc.web:launch"
 
 [tool.setuptools.packages.find]
 where = ["src"]
