@@ -2,6 +2,7 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
+import kvcalc.core.paging as paging
 from kvcalc.core.kv_cache import build_kv_layout
 from kvcalc.core.paging import KVByteBreakdown, calculate_kv_report
 from kvcalc.core.validate import validate_configuration
@@ -293,6 +294,30 @@ def test_capacity_rejects_forged_uniform_search_boundary_evidence():
             replace(capacity, **{field_name: forged_value})
 
 
+def test_nonuniform_request_rows_cannot_accept_injected_uniform_capacity_proof():
+    report = _report(
+        _standard_model(layers=1),
+        WorkloadConfig(
+            batch=2,
+            prompt=1,
+            prompt_lengths=(1, 3),
+            per_gpu_kv_budget_bytes=512,
+        ),
+    )
+    assert report.capacity is not None
+    assert report.capacity.max_uniform_batch is None
+    forged_capacity = replace(
+        report.capacity,
+        max_uniform_batch=2,
+        max_candidate_worst_allocated_bytes=512,
+        next_candidate_batch=3,
+        next_candidate_worst_allocated_bytes=768,
+    )
+
+    with pytest.raises(ConfigError, match="uniform.*request"):
+        replace(report, capacity=forged_capacity)
+
+
 def test_zero_uniform_capacity_carries_exact_first_failing_boundary():
     report = _report(
         _standard_model(layers=1, moe=True),
@@ -305,6 +330,96 @@ def test_zero_uniform_capacity_carries_exact_first_failing_boundary():
     assert report.capacity.max_candidate_worst_allocated_bytes == 0
     assert report.capacity.next_candidate_batch == 2
     assert report.capacity.next_candidate_worst_allocated_bytes == 128
+
+
+@pytest.mark.parametrize(
+    ("model", "workload", "parallel", "candidate_batches"),
+    [
+        (
+            _standard_model(layers=8, moe=True),
+            WorkloadConfig(batch=4, prompt=17, generate=3, block_size=16),
+            ParallelConfig(tp=2, pp=3, ep=2, pp_layer_allocation=(4, 3, 1)),
+            (2, 4, 8),
+        ),
+        (
+            _mla_model("absorbed"),
+            WorkloadConfig(batch=2, prompt=9, block_size=8),
+            ParallelConfig(tp=8, pp=2),
+            (1, 2, 4),
+        ),
+        (
+            _standard_model(layers=2, moe=True),
+            WorkloadConfig(batch=4, prompt=16, block_size=16),
+            ParallelConfig(ep=2, cp=2),
+            (2, 4, 8),
+        ),
+    ],
+)
+def test_uniform_worst_rank_primitive_matches_full_placement(
+    model,
+    workload,
+    parallel,
+    candidate_batches,
+):
+    validated = validate_configuration(model, workload, parallel, _topology())
+    layout = build_kv_layout(model, parallel)
+    for candidate_batch in candidate_batches:
+        candidate_workload = WorkloadConfig(
+            batch=candidate_batch,
+            prompt=workload.prompt,
+            generate=workload.generate,
+            observation=workload.observation,
+            block_size=workload.block_size,
+        )
+        candidate = validate_configuration(
+            model,
+            candidate_workload,
+            parallel,
+            _topology(),
+        )
+        full = calculate_kv_report(candidate, layout, calculate_capacity=False)
+
+        assert paging._uniform_worst_rank_allocated_bytes(
+            validated,
+            layout,
+            candidate_batch,
+        ) == full.worst_rank.bytes.allocated_bytes
+
+
+def test_large_uniform_capacity_search_does_not_build_candidate_reports(monkeypatch):
+    model = _standard_model(layers=1, moe=True)
+    parallel = ParallelConfig(ep=2)
+    workload = WorkloadConfig(
+        batch=2,
+        prompt=1,
+        per_gpu_kv_budget_bytes=128 * 1_000_000,
+    )
+    validated = validate_configuration(model, workload, parallel, _topology())
+    original_calculate = paging.calculate_kv_report
+    original_validate = paging.validate_configuration
+    calls = {"calculate": 0, "validate": 0}
+
+    def counted_calculate(*args, **kwargs):
+        calls["calculate"] += 1
+        if calls["calculate"] > 1:
+            raise AssertionError("capacity search constructed a candidate report")
+        return original_calculate(*args, **kwargs)
+
+    def counted_validate(*args, **kwargs):
+        calls["validate"] += 1
+        if calls["validate"] > 1:
+            raise AssertionError("capacity search validated a candidate workload")
+        return original_validate(*args, **kwargs)
+
+    monkeypatch.setattr(paging, "calculate_kv_report", counted_calculate)
+    monkeypatch.setattr(paging, "validate_configuration", counted_validate)
+
+    report = paging.calculate_kv_report(validated)
+
+    assert calls == {"calculate": 1, "validate": 1}
+    assert report.capacity is not None
+    assert report.capacity.max_uniform_batch == 2_000_000
+    assert report.capacity.next_candidate_batch == 2_000_002
 
 
 def test_public_report_is_deeply_immutable_exact_and_rejects_inconsistent_aggregates():
@@ -510,3 +625,22 @@ def test_calculation_rejects_a_layout_from_another_model():
 
     with pytest.raises(ConfigError, match="layout.*validated"):
         calculate_kv_report(validated, wrong_layout)
+
+
+def test_calculation_rebuilds_and_rejects_forged_validated_derivatives():
+    validated = validate_configuration(
+        _standard_model(layers=2),
+        WorkloadConfig(batch=1, prompt=8),
+        ParallelConfig(),
+        _topology(),
+    )
+    forged_values = (
+        replace(validated, pipeline_layers=(1,)),
+        replace(validated, expert_request_ranges=(range(1, 2),)),
+        replace(validated, context_sequence_ranges=()),
+        replace(validated, rank_coords=()),
+    )
+
+    for forged in forged_values:
+        with pytest.raises(ConfigError, match="validated.*canonical"):
+            calculate_kv_report(forged)

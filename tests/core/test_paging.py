@@ -59,3 +59,17 @@ def test_page_allocation_direct_construction_validates_every_derived_field():
             allocated_tokens=1,
             wasted_tokens=0,
         )
+
+
+def test_page_allocation_direct_construction_normalizes_allocated_token_lists():
+    allocation = PageAllocation(
+        lengths=[1, 17],
+        block_size=16,
+        effective_tokens=18,
+        per_request_allocated_tokens=[16, 32],
+        allocated_tokens=48,
+        wasted_tokens=30,
+    )
+
+    assert allocation.lengths == (1, 17)
+    assert allocation.per_request_allocated_tokens == (16, 32)

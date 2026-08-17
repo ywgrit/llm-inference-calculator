@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from kvcalc.domain.model import ConfigError, ParallelConfig, WorkloadConfig
+from kvcalc.domain.model import ConfigError, ParallelConfig
 from kvcalc.domain.results import ResultClass
 
 from .kv_cache import KVLayout, build_kv_layout
@@ -79,7 +79,12 @@ class PageAllocation:
             "wasted_tokens": expected_waste,
         }
         for field_name, expected_value in expected.items():
-            if getattr(self, field_name) != expected_value:
+            actual_value = (
+                per_request
+                if field_name == "per_request_allocated_tokens"
+                else getattr(self, field_name)
+            )
+            if actual_value != expected_value:
                 raise ConfigError(
                     f"{field_name} must equal the exact per-request page allocation ({expected_value})."
                 )
@@ -781,6 +786,19 @@ class KVPlacementReport:
                 raise ConfigError("capacity batch_step must equal parallel.ep.")
             if self.capacity.current_batch != len(self.requests):
                 raise ConfigError("capacity current_batch must equal the report request count.")
+            if self.capacity.max_uniform_batch is not None:
+                request_signatures = {
+                    (
+                        row.prompt_tokens,
+                        row.reservation_tokens - row.prompt_tokens,
+                        row.generated_populated_tokens,
+                    )
+                    for row in self.requests
+                }
+                if len(request_signatures) != 1:
+                    raise ConfigError(
+                        "uniform capacity evidence requires uniform request prompt, generation, and observation lengths."
+                    )
 
 
 def _sum_breakdowns(values: Sequence[KVByteBreakdown] | object) -> KVByteBreakdown:
@@ -824,13 +842,47 @@ def _breakdown_from_tokens(
 ) -> KVByteBreakdown:
     total_tokens = prompt_tokens + generated_tokens
     return KVByteBreakdown(
-        prompt_bytes=prompt_tokens * bytes_per_token,
-        generated_populated_bytes=generated_tokens * bytes_per_token,
-        total_populated_bytes=total_tokens * bytes_per_token,
-        reservation_bytes=reservation_tokens * bytes_per_token,
-        allocated_bytes=allocated_tokens * bytes_per_token,
-        page_waste_bytes=(allocated_tokens - total_tokens) * bytes_per_token,
+        prompt_bytes=_physical_bytes(prompt_tokens, bytes_per_token),
+        generated_populated_bytes=_physical_bytes(generated_tokens, bytes_per_token),
+        total_populated_bytes=_physical_bytes(total_tokens, bytes_per_token),
+        reservation_bytes=_physical_bytes(reservation_tokens, bytes_per_token),
+        allocated_bytes=_physical_bytes(allocated_tokens, bytes_per_token),
+        page_waste_bytes=_physical_bytes(allocated_tokens - total_tokens, bytes_per_token),
     )
+
+
+def _physical_bytes(tokens: int, bytes_per_token: int) -> int:
+    """Shared exact token-to-physical-byte primitive for placement and capacity."""
+
+    return tokens * bytes_per_token
+
+
+def _uniform_worst_rank_allocated_bytes(
+    validated: ValidatedConfiguration,
+    layout: KVLayout,
+    batch: int,
+) -> int:
+    """Return exact worst-rank bytes for a uniform EP-sized batch in O(1)."""
+
+    _positive_integer(batch, "batch")
+    parallel = validated.parallel
+    if batch % parallel.ep:
+        raise ConfigError("uniform capacity batch must be a multiple of ep.")
+    series = validated.series
+    generated_populated = series.populated_lengths[0] - series.prompt_lengths[0]
+    local_request_tokens = len(validated.context_sequence_ranges[0][0])
+    if parallel.cp == 1:
+        local_request_tokens += generated_populated
+    allocated_per_request = allocate_pages(
+        (local_request_tokens,),
+        validated.workload.block_size,
+    ).allocated_tokens
+    requests_per_ep_rank = batch // parallel.ep
+    worst_bytes_per_request = _physical_bytes(
+        allocated_per_request,
+        max(validated.pipeline_layers) * layout.local_bytes_per_token_per_layer,
+    )
+    return requests_per_ep_rank * worst_bytes_per_request
 
 
 def calculate_kv_report(
@@ -845,6 +897,21 @@ def calculate_kv_report(
         raise ConfigError("validated must be a ValidatedConfiguration.")
     if not isinstance(calculate_capacity, bool):
         raise ConfigError("calculate_capacity must be true or false.")
+    try:
+        canonical = validate_configuration(
+            validated.model,
+            validated.workload,
+            validated.parallel,
+            validated.topology,
+            series=validated.series,
+        )
+    except ConfigError:
+        raise
+    except (AttributeError, IndexError, TypeError) as error:
+        raise ConfigError("validated configuration cannot be rebuilt canonically.") from error
+    if validated != canonical:
+        raise ConfigError("validated configuration must match canonical derived placement fields.")
+    validated = canonical
     expected_layout = build_kv_layout(validated.model, validated.parallel)
     selected_layout = expected_layout if layout is None else layout
     if not isinstance(selected_layout, KVLayout) or selected_layout != expected_layout:
@@ -987,6 +1054,7 @@ def calculate_kv_report(
     worst = min(rows, key=lambda row: (-row.bytes.allocated_bytes, row.linear_rank))
     capacity = _build_capacity(
         validated,
+        selected_layout,
         rows,
         worst,
         calculate_maximum=calculate_capacity,
@@ -1025,6 +1093,7 @@ def calculate_kv_report(
 
 def _build_capacity(
     validated: ValidatedConfiguration,
+    layout: KVLayout,
     rows: tuple[RankKVRow, ...],
     worst: RankKVRow,
     *,
@@ -1047,7 +1116,7 @@ def _build_capacity(
     )
     worst_bytes = worst.bytes.allocated_bytes
     boundary = (
-        _maximum_uniform_batch(validated)
+        _maximum_uniform_batch(validated, layout)
         if calculate_maximum and _is_uniform(validated)
         else None
     )
@@ -1076,6 +1145,7 @@ def _is_uniform(validated: ValidatedConfiguration) -> bool:
 
 def _maximum_uniform_batch(
     validated: ValidatedConfiguration,
+    layout: KVLayout,
 ) -> tuple[int, int, int, int]:
     """Return the greatest fitting batch and its exact first-failing boundary."""
 
@@ -1087,24 +1157,7 @@ def _maximum_uniform_batch(
     def worst_bytes(batch: int) -> int:
         if batch in evaluated:
             return evaluated[batch]
-        candidate_workload = WorkloadConfig(
-            batch=batch,
-            prompt=validated.series.prompt_lengths[0],
-            generate=validated.series.generation_lengths[0],
-            observation=validated.workload.observation,
-            block_size=validated.workload.block_size,
-            per_gpu_kv_budget_bytes=validated.workload.per_gpu_kv_budget_bytes,
-        )
-        candidate = validate_configuration(
-            validated.model,
-            candidate_workload,
-            validated.parallel,
-            validated.topology,
-        )
-        result = calculate_kv_report(
-            candidate,
-            calculate_capacity=False,
-        ).worst_rank.bytes.allocated_bytes
+        result = _uniform_worst_rank_allocated_bytes(validated, layout, batch)
         evaluated[batch] = result
         return result
 
