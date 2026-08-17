@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "node",
+  "id": "h100-sxm-nvswitch-8",
+  "source_url": "https://www.nvidia.com/en-us/data-center/h100/",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "900 GB/s is retained as the advertised bidirectional aggregate NVLink bandwidth. Efficiency and latency are editable modeling defaults, not benchmark claims.",
+  "gpus_per_node": 8,
+  "advertised_bandwidth": {"value": 900, "unit": "GB/s", "direction": "bidirectional_aggregate"},
+  "default_efficiency": "0.85",
+  "default_startup_latency_seconds": "0.000003"
+}

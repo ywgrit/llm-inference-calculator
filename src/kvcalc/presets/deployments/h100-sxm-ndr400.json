@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "deployment",
+  "id": "h100-sxm-ndr400",
+  "source_url": "https://www.nvidia.com/en-us/data-center/h100/",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "Reference deployment selecting one H100 SXM/NVSwitch node and one NDR400 network leaf. Defaults are editable modeling inputs, not a benchmark.",
+  "node_id": "h100-sxm-nvswitch-8",
+  "network_id": "ndr400",
+  "default_nodes": 1,
+  "default_efficiency": "0.80",
+  "default_startup_latency_seconds": "0.000003",
+  "placement": "contiguous",
+  "collective_algorithm": "ring"
+}

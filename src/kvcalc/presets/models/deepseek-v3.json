@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "kind": "model",
+  "id": "deepseek-v3",
+  "source_url": "https://github.com/deepseek-ai/DeepSeek-V3/blob/main/inference/model.py",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "MLA and MoE fields follow the official DeepSeek-V3 inference implementation. Absorbed MLA cache mode is the offline modeling default and remains editable.",
+  "num_layers": 61,
+  "hidden_size": 7168,
+  "attention": {"type": "mla", "num_query_heads": 128, "kv_lora_rank": 512, "qk_nope_head_dim": 128, "qk_rope_head_dim": 64, "v_head_dim": 128, "cache_mode": "absorbed"},
+  "moe": {"routed_experts": 256, "top_k": 8, "dense_layers": 3, "shared_experts": 1},
+  "activation_dtype": "bf16",
+  "kv_dtype": "bf16"
+}

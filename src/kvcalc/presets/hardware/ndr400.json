@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "kind": "network",
+  "id": "ndr400",
+  "source_url": "https://www.nvidia.com/content/dam/en-zz/Solutions/networking/infiniband/connectx-7-datasheet.pdf",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "400 Gb/s is modeled as a one-direction port bandwidth. Efficiency and latency are editable modeling defaults, not benchmark claims.",
+  "advertised_bandwidth": {"value": 400, "unit": "Gb/s", "direction": "one_direction"},
+  "default_efficiency": "0.80",
+  "default_startup_latency_seconds": "0.000002"
+}

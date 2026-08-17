@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "node",
+  "id": "b200-sxm-nvswitch-8",
+  "source_url": "https://docs.nvidia.com/enterprise-reference-architectures/hgx-ai-factory-h100-h200-b200/latest/components.html",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "1800 GB/s is retained as an advertised bidirectional aggregate NVLink value. Efficiency and latency are editable modeling defaults, not benchmark claims.",
+  "gpus_per_node": 8,
+  "advertised_bandwidth": {"value": 1800, "unit": "GB/s", "direction": "bidirectional_aggregate"},
+  "default_efficiency": "0.85",
+  "default_startup_latency_seconds": "0.000003"
+}

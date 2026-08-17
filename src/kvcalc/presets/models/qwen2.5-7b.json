@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "kind": "model",
+  "id": "qwen2.5-7b",
+  "source_url": "https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/blob/main/config.json",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "Architecture fields mirror the official Qwen2.5 configuration; no runtime network access occurs.",
+  "num_layers": 28,
+  "hidden_size": 3584,
+  "attention": {"type": "standard", "num_query_heads": 28, "num_kv_heads": 4, "head_dim": 128},
+  "activation_dtype": "bf16",
+  "kv_dtype": "bf16"
+}

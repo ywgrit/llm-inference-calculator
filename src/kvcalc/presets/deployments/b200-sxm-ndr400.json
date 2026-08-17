@@ -1,0 +1,15 @@
+{
+  "schema_version": 1,
+  "kind": "deployment",
+  "id": "b200-sxm-ndr400",
+  "source_url": "https://docs.nvidia.com/enterprise-reference-architectures/hgx-ai-factory-h100-h200-b200/latest/components.html",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "Reference deployment selecting one B200 SXM/NVSwitch node and one NDR400 network leaf. Defaults are editable modeling inputs, not a benchmark.",
+  "node_id": "b200-sxm-nvswitch-8",
+  "network_id": "ndr400",
+  "default_nodes": 1,
+  "default_efficiency": "0.80",
+  "default_startup_latency_seconds": "0.000003",
+  "placement": "contiguous",
+  "collective_algorithm": "ring"
+}

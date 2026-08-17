@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "node",
+  "id": "generic-pcie-gen5-x16",
+  "source_url": "https://pcisig.com/specifications/pciexpress/",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "128 GB/s is a generic bidirectional aggregate PCIe Gen5 x16 modeling value. Efficiency and latency are editable modeling defaults, not benchmark claims.",
+  "gpus_per_node": 8,
+  "advertised_bandwidth": {"value": 128, "unit": "GB/s", "direction": "bidirectional_aggregate"},
+  "default_efficiency": "0.70",
+  "default_startup_latency_seconds": "0.000005"
+}

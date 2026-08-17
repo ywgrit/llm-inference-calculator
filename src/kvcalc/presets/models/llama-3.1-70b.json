@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "kind": "model",
+  "id": "llama-3.1-70b",
+  "source_url": "https://github.com/meta-llama/llama-models/blob/main/models/llama3_1/MODEL_CARD.md",
+  "source_revision_or_access_date": "accessed-2026-08-17",
+  "notes": "Architecture fields are sourced from Meta's Llama 3.1 release materials; no runtime network access occurs.",
+  "num_layers": 80,
+  "hidden_size": 8192,
+  "attention": {"type": "standard", "num_query_heads": 64, "num_kv_heads": 8, "head_dim": 128},
+  "activation_dtype": "bf16",
+  "kv_dtype": "bf16"
+}
