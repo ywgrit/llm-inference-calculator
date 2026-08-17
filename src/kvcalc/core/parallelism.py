@@ -20,7 +20,7 @@ from .collectives import (
     ring_allreduce,
     ring_reducescatter,
 )
-from .validate import ValidatedConfiguration
+from .validate import ValidatedConfiguration, validate_configuration
 
 
 ParallelDimension = Literal["tp", "pp", "ep", "cp", "pd"]
@@ -423,7 +423,7 @@ class ParallelEventReport:
 def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     """Generate exact TP activation collective events from validated ownership."""
 
-    _require_validated(validated)
+    validated = _canonical_validated(validated)
     parallel = validated.parallel
     assumptions = (
         "TP events use local EP request ownership and local CP sequence shards.",
@@ -456,7 +456,7 @@ def build_tp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
 def build_pp_events(validated: ValidatedConfiguration) -> ParallelEventReport:
     """Generate adjacent-stage P2P activation transfers for matching PP lanes."""
 
-    _require_validated(validated)
+    validated = _canonical_validated(validated)
     parallel = validated.parallel
     assumptions = (
         "PP events use local EP request ownership and local CP sequence shards.",
@@ -691,10 +691,22 @@ def _local_active_tokens(
     )
 
 
-def _require_validated(validated: object) -> ValidatedConfiguration:
+def _canonical_validated(validated: object) -> ValidatedConfiguration:
     if not isinstance(validated, ValidatedConfiguration):
         raise ConfigError("validated must be a ValidatedConfiguration.")
-    return validated
+    canonical = validate_configuration(
+        validated.model,
+        validated.workload,
+        validated.parallel,
+        validated.topology,
+        series=validated.series,
+    )
+    if canonical != validated:
+        raise ConfigError(
+            "validated derived context must match canonical validation output; "
+            "rebuild it with validate_configuration."
+        )
+    return canonical
 
 
 __all__ = [

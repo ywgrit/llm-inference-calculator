@@ -5,6 +5,7 @@ import pytest
 
 from kvcalc.core import (
     ParallelCommunicationEvent,
+    build_pp_events,
     build_tp_events,
     tp_events_for_uniform_decode,
     validate_configuration,
@@ -320,3 +321,33 @@ def test_arbitrarily_large_event_totals_keep_exact_bounded_audit_text() -> None:
     assert report.send_bytes_per_rank == 4 * huge_hidden
     assert hex(report.send_bytes_per_rank) in report.substitution
     assert all(hex(event.send_bytes_per_rank) in event.substitution for event in report.events)
+
+
+@pytest.mark.parametrize("builder", [build_tp_events, build_pp_events])
+@pytest.mark.parametrize(
+    "forger",
+    [
+        lambda validated: replace(validated, pipeline_layers=(4, 1)),
+        lambda validated: replace(
+            validated,
+            expert_request_ranges=(range(0, 1),),
+        ),
+        lambda validated: replace(
+            validated,
+            context_sequence_ranges=(
+                (range(0, 4),),
+                *validated.context_sequence_ranges[1:],
+            ),
+        ),
+    ],
+    ids=["pipeline-layers", "expert-request-ranges", "context-sequence-ranges"],
+)
+def test_event_builders_reject_forged_validated_derived_context(builder, forger) -> None:
+    validated = _validated(
+        layers=5,
+        workload=WorkloadConfig(batch=4, prompt=8, generate=0),
+        parallel=ParallelConfig(tp=2, pp=2),
+    )
+
+    with pytest.raises(ConfigError, match="derived context.*canonical"):
+        builder(forger(validated))
