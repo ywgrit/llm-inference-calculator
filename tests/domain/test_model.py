@@ -17,9 +17,22 @@ from kvcalc.domain.model import (
 )
 
 
-def test_bf16_has_two_bytes_and_a_stable_label():
-    assert DataType.BF16.value == 2
-    assert DataType.BF16.bytes == 2
+@pytest.mark.parametrize(
+    ("data_type", "byte_count"),
+    [
+        (DataType.FP32, 4),
+        (DataType.FP16, 2),
+        (DataType.BF16, 2),
+        (DataType.FP8, 1),
+        (DataType.INT8, 1),
+    ],
+)
+def test_data_types_expose_their_byte_counts(data_type, byte_count):
+    assert data_type.value == byte_count
+    assert data_type.bytes == byte_count
+
+
+def test_bf16_has_a_stable_label():
     assert DataType.BF16.label == "BF16"
 
 
@@ -34,6 +47,18 @@ def test_standard_model_infers_head_dimension_from_hidden_size():
     )
 
     assert config.head_dim == 128
+
+
+def test_model_defaults_activation_and_kv_dtype_to_bf16():
+    config = ModelConfig(
+        name="test-model",
+        num_layers=32,
+        hidden_size=4096,
+        attention=StandardAttention(num_query_heads=32, num_kv_heads=8),
+    )
+
+    assert config.activation_dtype is DataType.BF16
+    assert config.kv_dtype is DataType.BF16
 
 
 def test_standard_model_preserves_valid_explicit_head_dimension_and_independent_dtypes():
@@ -103,6 +128,18 @@ def test_moe_rejects_top_k_larger_than_routed_experts():
         MoEConfig(routed_experts=4, top_k=5, dense_layers=0, shared_experts=0)
 
 
+@pytest.mark.parametrize(
+    ("kwargs", "field_name"),
+    [
+        ({"routed_experts": 0, "top_k": 1, "dense_layers": 0, "shared_experts": 0}, "routed_experts"),
+        ({"routed_experts": 1, "top_k": 0, "dense_layers": 0, "shared_experts": 0}, "top_k"),
+    ],
+)
+def test_moe_requires_positive_routed_experts_and_top_k(kwargs, field_name):
+    with pytest.raises(ConfigError, match=field_name):
+        MoEConfig(**kwargs)
+
+
 def test_prefill_only_workload_is_valid_but_negative_generation_is_rejected():
     config = WorkloadConfig(batch=2, prompt=128, generate=0)
     assert config.generate == 0
@@ -162,6 +199,41 @@ def test_topology_and_estimator_validate_efficiency_ranges():
         )
     with pytest.raises(ConfigError, match="compute_efficiency"):
         EstimatorConfig(compute_efficiency=Decimal("0"))
+
+
+@pytest.mark.parametrize("invalid", [Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")])
+def test_topology_rejects_non_finite_exact_numeric_values_with_config_errors(invalid):
+    with pytest.raises(ConfigError, match="intra_node_bandwidth_bytes_per_s"):
+        TopologyConfig(
+            nodes=1,
+            gpus_per_node=8,
+            intra_node_bandwidth_bytes_per_s=invalid,
+            inter_node_bandwidth_bytes_per_s=1,
+        )
+    with pytest.raises(ConfigError, match="startup_latency_seconds"):
+        TopologyConfig(
+            nodes=1,
+            gpus_per_node=8,
+            intra_node_bandwidth_bytes_per_s=1,
+            inter_node_bandwidth_bytes_per_s=1,
+            startup_latency_seconds=invalid,
+        )
+    with pytest.raises(ConfigError, match="kernel_launch_latency_seconds"):
+        EstimatorConfig(kernel_launch_latency_seconds=invalid)
+
+
+@pytest.mark.parametrize("invalid", [Decimal("NaN"), float("inf"), float("-inf")])
+def test_efficiency_validators_reject_non_finite_values_with_config_errors(invalid):
+    with pytest.raises(ConfigError, match="efficiency"):
+        TopologyConfig(
+            nodes=1,
+            gpus_per_node=8,
+            intra_node_bandwidth_bytes_per_s=1,
+            inter_node_bandwidth_bytes_per_s=1,
+            efficiency=invalid,
+        )
+    with pytest.raises(ConfigError, match="compute_efficiency"):
+        EstimatorConfig(compute_efficiency=invalid)
 
 
 def test_pd_config_only_checks_its_own_node_lists():

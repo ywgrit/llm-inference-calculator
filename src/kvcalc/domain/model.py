@@ -34,6 +34,8 @@ def _require_sequence(value: object, field_name: str) -> tuple[object, ...]:
 def _require_decimal_or_int(value: object, field_name: str, *, allow_zero: bool) -> None:
     if isinstance(value, bool) or not isinstance(value, (Decimal, int)):
         raise ConfigError(f"{field_name} must be an exact Decimal or integer.")
+    if isinstance(value, Decimal) and not value.is_finite():
+        raise ConfigError(f"{field_name} must be finite.")
     if value < 0 or (not allow_zero and value == 0):
         qualifier = "non-negative" if allow_zero else "positive"
         raise ConfigError(f"{field_name} must be {qualifier}.")
@@ -43,6 +45,8 @@ def _require_efficiency(value: object, field_name: str) -> None:
     if isinstance(value, bool) or not isinstance(value, (Decimal, int, float)):
         raise ConfigError(f"{field_name} must be a number in (0, 1].")
     decimal_value = Decimal(str(value))
+    if not decimal_value.is_finite():
+        raise ConfigError(f"{field_name} must be finite.")
     if decimal_value <= 0 or decimal_value > 1:
         raise ConfigError(f"{field_name} must be in (0, 1].")
 
@@ -111,7 +115,9 @@ class MoEConfig:
     shared_experts: int
 
     def __post_init__(self) -> None:
-        for field_name in ("routed_experts", "top_k", "dense_layers", "shared_experts"):
+        for field_name in ("routed_experts", "top_k"):
+            _require_int(getattr(self, field_name), field_name)
+        for field_name in ("dense_layers", "shared_experts"):
             _require_int(getattr(self, field_name), field_name, minimum=0)
         if self.top_k > self.routed_experts:
             raise ConfigError("top_k cannot exceed routed_experts.")
@@ -123,8 +129,8 @@ class ModelConfig:
     num_layers: int
     hidden_size: int
     attention: StandardAttention | MLAAttention
-    activation_dtype: DataType
-    kv_dtype: DataType
+    activation_dtype: DataType = DataType.BF16
+    kv_dtype: DataType = DataType.BF16
     head_dim: int | None = None
     moe: MoEConfig | None = None
     preset_revision: str | None = None

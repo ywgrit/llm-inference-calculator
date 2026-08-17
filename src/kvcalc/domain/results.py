@@ -42,6 +42,15 @@ def _frozen_mapping(value: object, field_name: str) -> Mapping[str, object]:
     return MappingProxyType(dict(value))
 
 
+def _nonempty_display_content(value: object, field_name: str) -> None:
+    if value is None:
+        raise ConfigError(f"{field_name} must not contain empty content.")
+    if isinstance(value, str) and not value.strip():
+        raise ConfigError(f"{field_name} must not contain empty content.")
+    if isinstance(value, (Mapping, Sequence)) and not isinstance(value, (str, bytes)) and not value:
+        raise ConfigError(f"{field_name} must not contain empty content.")
+
+
 @dataclass(frozen=True)
 class Metric:
     id: str
@@ -60,6 +69,8 @@ class Metric:
             raise ConfigError("bytes metric values must be integers.")
         if self.unit in _TIME_UNITS and not isinstance(self.value, Decimal):
             raise ConfigError("time metric values must be Decimal instances.")
+        if self.unit in _TIME_UNITS and not self.value.is_finite():
+            raise ConfigError("time metric values must be finite.")
 
 
 @dataclass(frozen=True)
@@ -91,9 +102,14 @@ class CalculationStep:
         if isinstance(self.intermediates, Mapping):
             if not self.intermediates:
                 raise ConfigError("intermediates must not be empty.")
+            for key, value in self.intermediates.items():
+                _nonempty_display_content(key, "intermediates")
+                _nonempty_display_content(value, "intermediates")
             object.__setattr__(self, "intermediates", _frozen_mapping(self.intermediates, "intermediates"))
         else:
             intermediates = _nonempty_sequence(self.intermediates, "intermediates")
+            for value in intermediates:
+                _nonempty_display_content(value, "intermediates")
             object.__setattr__(self, "intermediates", intermediates)
         for field_name in ("follow_up_ids", "boundaries", "provenance", "assumptions"):
             values = _nonempty_sequence(getattr(self, field_name), field_name)
@@ -140,6 +156,8 @@ class CommunicationEvent:
             raise ConfigError("result_class must be a ResultClass.")
         if self.duration_seconds is not None and not isinstance(self.duration_seconds, Decimal):
             raise ConfigError("duration_seconds must be a Decimal when provided.")
+        if self.duration_seconds is not None and not self.duration_seconds.is_finite():
+            raise ConfigError("duration_seconds must be finite when provided.")
 
 
 @dataclass(frozen=True)
