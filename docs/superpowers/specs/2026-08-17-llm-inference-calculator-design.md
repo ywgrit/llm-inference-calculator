@@ -2,7 +2,7 @@
 
 **Date:** 2026-08-17  
 **Status:** Approved direction; detailed design delegated to the implementer  
-**Audience:** LLM inference engineers preparing for senior or expert interviews
+**Audience:** LLM inference engineers performing capacity and deployment analysis
 
 ## 1. Purpose
 
@@ -15,10 +15,10 @@ Every result must show:
 3. intermediate steps;
 4. the result and unit;
 5. engineering meaning;
-6. likely interview follow-up questions; and
+6. likely engineering validation questions; and
 7. assumptions, boundaries, and invalid cases.
 
-The deliverable includes a reusable calculation engine, a command-line interface, a lightweight Streamlit interface, offline model/hardware presets, and a Chinese interview handbook that retains standard English terminology.
+The deliverable includes a reusable calculation engine, a command-line interface, a lightweight Streamlit interface, offline model/hardware presets, and a Chinese engineering guide that retains standard English terminology.
 
 ## 2. Goals and Non-goals
 
@@ -69,7 +69,7 @@ kvcalc analyze --model deepseek-v3 --batch 8 --prompt 32768 --generate 512 \
   --tp 1 --ep 8 --replicas 2 --nodes 2 --gpus-per-node 8 --format markdown
 ```
 
-`analyze` produces the combined interview-oriented report. `kv` and `comm` produce focused reports. `--format` supports `table`, `json`, and `markdown`; JSON preserves numeric byte counts and result classifications for scripting.
+`analyze` produces the combined auditable engineering report. `kv` and `comm` produce focused reports. `--format` supports `table`, `json`, and `markdown`; JSON preserves numeric byte counts and result classifications for scripting.
 
 Manual model parameters override a preset only when explicitly supplied. The report lists every override.
 
@@ -80,7 +80,7 @@ The web interface has four pages:
 1. **Model and workload**: preset selection and validated manual parameters.
 2. **KV Cache**: effective bytes, block allocation, TP/PP placement, and capacity.
 3. **Communication**: events by phase, parallel dimension, collective, and link scope.
-4. **How to explain it**: formulas, substituted steps, engineering interpretation, interview follow-ups, and caveats.
+4. **How to validate it**: formulas, substituted steps, engineering interpretation, validation questions, and caveats.
 
 The web layer calls the same application service as the CLI. It contains no duplicate formula implementation.
 
@@ -101,7 +101,7 @@ The Python package is `kvcalc` and uses focused modules:
 - `presets/`: versioned JSON model and hardware presets with provenance.
 - `cli.py`: command parsing and rendering only.
 - `web.py`: Streamlit widgets and rendering only.
-- `docs/interview-handbook.md`: systematic interview material.
+- `docs/engineering-guide.md`: systematic engineering reference.
 
 The dependency direction is `interfaces -> analyze -> core -> domain`. Presets and explanation rules are data providers. Core modules do not import CLI, Streamlit, or rendering libraries.
 
@@ -296,7 +296,7 @@ For AllGather, `M` is the final gathered output size. For ReduceScatter, `M` is 
 
 The formulas require equal chunks by tensor elements, not by arbitrary bytes. Each event therefore stores `element_count` and `element_size_bytes`. In default strict mode, the dimension being chunked must be divisible by `P`. If explicit padding is enabled, the program rounds the element count up to the next multiple of `P`, calculates traffic from the padded element count, and reports padding elements and bytes as a separate `EXACT` metric. It never represents `M/P` as a fractional byte or silently drops a remainder.
 
-The program does not add send and receive values together and call that “network volume.” Both are displayed so an interviewer can choose the desired convention. Traffic is `EXACT` only with respect to the explicitly selected algorithm and padding policy, not with respect to an unknown runtime algorithm.
+The program does not add send and receive values together and call that “network volume.” Both are displayed so an operator can choose the desired convention. Traffic is `EXACT` only with respect to the explicitly selected algorithm and padding policy, not with respect to an unknown runtime algorithm.
 
 ## 9. Inference Communication Events
 
@@ -406,7 +406,7 @@ estimated_time = steps * startup_latency + critical_path_bytes / (bandwidth * ef
 - Chinese engineering interpretation with English terminology;
 - provenance/source identifiers;
 - assumptions and excluded overheads;
-- interview follow-up question IDs.
+- validation follow-up question IDs.
 
 Explanation text is selected by deterministic rules. No LLM is invoked. JSON output includes stable IDs instead of relying on rendered prose.
 
@@ -419,7 +419,7 @@ Reports are organized as:
 5. communication events and totals;
 6. lower bounds and estimates;
 7. engineering interpretation;
-8. interview follow-ups with answer points; and
+8. validation follow-ups with answer points; and
 9. limitations.
 
 ## 12. Presets and Provenance
@@ -506,7 +506,7 @@ Tests use `pytest` and follow test-first development.
 
 Independent expected constants in tests must not call production helper functions. Float comparisons are limited to time estimates; all capacity and traffic expectations are exact integers.
 
-## 15. Interview Handbook
+## 15. Engineering Guide
 
 The handbook progresses from derivation to system trade-offs:
 
@@ -523,7 +523,7 @@ The handbook progresses from derivation to system trade-offs:
 11. NVLink/PCIe versus InfiniBand/RoCE topology.
 12. Why byte-accurate models still cannot predict production latency.
 
-Each chapter contains a derivation, a calculator command, a worked example, common wrong answers, interviewer follow-ups, and concise answer points.
+Each chapter contains a derivation, a calculator command, a worked example, common wrong answers, engineering validation questions, and concise answer points.
 
 ## 16. Acceptance Criteria
 
@@ -537,7 +537,7 @@ The project is complete when:
 - all presets include provenance and pass schema validation;
 - hand-calculated golden cases and property tests pass;
 - invalid configurations fail rather than silently approximating;
-- the interview handbook covers every implemented calculation and its boundaries; and
+- the engineering guide covers every implemented calculation and its boundaries; and
 - a README provides installation, quick-start, and example reports.
 
 ## 17. Primary References

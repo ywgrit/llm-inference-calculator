@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 import sys
 
 
@@ -69,3 +70,17 @@ def test_launch_uses_headless_mode_without_first_run_prompt(monkeypatch) -> None
     assert "--server.headless=true" in captured["argv"]
     assert "--browser.gatherUsageStats=false" in captured["argv"]
     assert captured["check"] is False
+
+
+def test_web_uses_neutral_calculation_detail_wording() -> None:
+    from kvcalc import web
+
+    main_source = inspect.getsource(web.main)
+    steps_source = inspect.getsource(web._show_steps)
+    assert "计算详解" in main_source
+    assert "验证问题" in steps_source
+    for term in (
+        "".join(chr(code) for code in (0x9762, 0x8BD5)),
+        "".join(chr(code) for code in (105, 110, 116, 101, 114, 118, 105, 101, 119)),
+    ):
+        assert term.casefold() not in (main_source + steps_source).casefold()

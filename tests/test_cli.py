@@ -5,11 +5,16 @@ import json
 import pytest
 
 from kvcalc.cli import main
+from kvcalc.cli import build_parser
 
 
 def _run(capsys: pytest.CaptureFixture[str], argv: list[str]) -> str:
     assert main(argv) == 0
     return capsys.readouterr().out
+
+
+def test_analyze_help_describes_an_auditable_engineering_report() -> None:
+    assert "combined auditable engineering report" in build_parser().format_help()
 
 
 @pytest.mark.parametrize("fmt", ["table", "json", "markdown"])

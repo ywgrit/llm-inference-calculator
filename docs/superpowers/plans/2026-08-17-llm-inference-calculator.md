@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Build an offline, deterministic Python calculator that explains KV-cache capacity and LLM inference communication through a CLI, Streamlit UI, presets, and an interview handbook.
+**Goal:** Build an offline, deterministic Python calculator that explains KV-cache capacity and LLM inference communication through a CLI, Streamlit UI, presets, and an engineering guide.
 
 **Architecture:** A pure standard-library domain/core package performs exact integer calculations and produces structured reports. Thin CLI and Streamlit adapters render the same reports; JSON presets and deterministic explanation rules provide offline data and teaching content.
 
@@ -37,7 +37,7 @@ src/kvcalc/cli.py                     argparse adapter
 src/kvcalc/web.py                     Streamlit adapter
 tests/                                independent unit/integration tests
 README.md                             install and quick start
-docs/interview-handbook.md            Chinese expert interview guide
+docs/engineering-guide.md             Chinese engineering reference
 ```
 
 Implementation runs in a dedicated feature worktree. Do not install the package globally; use `.venv` inside that worktree.
@@ -746,11 +746,11 @@ git add src/kvcalc/web.py tests/test_web.py
 git commit -m "feat: add Streamlit calculator interface"
 ```
 
-### Task 14: README and Interview Handbook
+### Task 14: README and Engineering Guide
 
 **Files:**
 - Create: `README.md`
-- Create: `docs/interview-handbook.md`
+- Create: `docs/engineering-guide.md`
 - Create: `tests/test_docs.py`
 
 - [ ] **Step 1: Write failing documentation coverage tests**
@@ -776,8 +776,8 @@ Run: `.venv/bin/python -m pytest tests/test_docs.py -v`
 Expected: all sections and commands validate.
 
 ```bash
-git add README.md docs/interview-handbook.md tests/test_docs.py
-git commit -m "docs: add calculator guide and interview handbook"
+git add README.md docs/engineering-guide.md tests/test_docs.py
+git commit -m "docs: add calculator and engineering guides"
 ```
 
 ### Task 15: Full Verification and Release Check

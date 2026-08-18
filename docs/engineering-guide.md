@@ -1,6 +1,6 @@
-# LLM 推理计算面试手册
+# LLM 推理容量与通信工程指南
 
-本手册用中文解释 KV Cache 和通信量“到底在算什么”。所有公式都用 ASCII，方便直接粘贴到 terminal、白板或面试文档。命令均在安装 KVCalc 后执行。
+本指南用中文解释 KV Cache 和通信量“到底在算什么”。所有公式都用 ASCII，方便直接粘贴到 terminal、运行记录或设计文档。命令均在安装 KVCalc 后执行。
 
 ## 先回答五个核心困惑
 
@@ -35,8 +35,8 @@ cluster_bytes = active_requests * request_bytes * replicas
 ### Calculator command
 
 ```sh
-kvcalc kv --model llama-3.1-8b --batch 1 --prompt 8192 --format markdown
-kvcalc kv --model llama-3.1-8b --batch 32 --prompt 8192 --tp 8 --format json
+kvcalc kv --model llama-3.1-8b --batch 1 --prompt 8192 --format json
+kvcalc analyze --model llama-3.1-8b --batch 1 --prompt 16 --generate 1 --tp 2 --format json
 ```
 
 ### Worked example
@@ -93,9 +93,10 @@ MHA 每个 query head 都有 K/V head；GQA 多个 query heads 共用较少 KV h
 ### Calculator command
 
 ```sh
-kvcalc kv --model manual --layers 32 --hidden-size 4096 --query-heads 32 --kv-heads 8 --batch 1 --prompt 8192
-kvcalc kv --model deepseek-v3 --mla-cache-mode absorbed --batch 1 --prompt 4096
-kvcalc kv --model deepseek-v3 --mla-cache-mode naive --batch 1 --prompt 4096
+kvcalc kv --model manual --name manual-gqa --layers 2 --hidden-size 256 --query-heads 4 --kv-heads 2 --head-dim 64 --kv-dtype bf16 --batch 1 --prompt 1 --format json
+kvcalc kv --model deepseek-v3 --mla-cache-mode absorbed --batch 1 --prompt 1 --format json
+kvcalc kv --model deepseek-v3 --mla-cache-mode naive --batch 1 --prompt 1 --format json
+kvcalc kv --model manual --name manual-mla --layers 61 --hidden-size 7168 --query-heads 128 --attention mla --kv-lora-rank 512 --qk-nope-head-dim 128 --qk-rope-head-dim 64 --v-head-dim 128 --mla-cache-mode absorbed --kv-dtype bf16 --batch 1 --prompt 1 --format json
 ```
 
 ### Worked example
@@ -142,8 +143,8 @@ page 不允许跨 request 拼接，所以长度 17 与 31、block size 16 分别
 ### Calculator command
 
 ```sh
-kvcalc kv --model llama-3.1-8b --batch 32 --prompt 8192 --tp 8 --block-size 16 --kv-budget-bytes 68719476736
-kvcalc analyze --model llama-3.1-8b --batch 4 --prompt 4096 --generate 512 --tp 8 --pp 2 --cp 2
+kvcalc kv --model llama-3.1-8b --batch 1 --prompt 17 --block-size 16 --kv-budget-bytes 8388608 --format json
+kvcalc analyze --model llama-3.1-8b --batch 1 --prompt 16 --generate 1 --tp 2 --format json
 ```
 
 ### Worked example
@@ -191,8 +192,8 @@ ring allreduce 有 reduce-scatter 和 allgather 两个 phase，故是两倍 `G-1
 ### Calculator command
 
 ```sh
-kvcalc comm --model llama-3.1-8b --batch 1 --prompt 4096 --generate 1 --tp 8 --format markdown
-kvcalc analyze --model llama-3.1-8b --batch 1 --prompt 4096 --tp 8 --pp 2 --ep 4 --cp 2
+kvcalc comm --model llama-3.1-8b --batch 1 --prompt 1 --tp 8 --format json
+kvcalc comm --model llama-3.1-8b --batch 1 --prompt 1 --tp 8 --nodes 2 --gpus-per-node 4 --format json
 ```
 
 ### Worked example
@@ -251,8 +252,8 @@ time_estimate = startup_latency_seconds + payload_bytes / (bandwidth_bytes_per_s
 ### Calculator command
 
 ```sh
-kvcalc comm --model llama-3.1-8b --batch 1 --prompt 4096 --tp 8 --nodes 1
-kvcalc comm --model llama-3.1-8b --batch 1 --prompt 4096 --tp 8 --nodes 2 --efficiency 0.7
+kvcalc comm --model llama-3.1-8b --batch 1 --prompt 1 --tp 8 --format json
+kvcalc comm --model llama-3.1-8b --batch 1 --prompt 1 --tp 8 --nodes 2 --gpus-per-node 4 --format json
 ```
 
 ### Worked example
@@ -281,7 +282,7 @@ topology 模型不是硬件规格认证、NCCL 性能预测器或端到端 servi
 
 ### Plain motivation
 
-面试中最有价值的不是背某模型数字，而是稳定的 workflow：先收集 shape/length/placement，再用明确公式，最后标明 result class 和不能回答的事情。
+工程评估中最重要的不是背某个模型数字，而是使用稳定的 workflow：先收集 shape/length/placement，再用明确公式，最后标明 result class 和不能回答的事情。
 
 ### ASCII formula
 
@@ -301,8 +302,8 @@ topology 模型不是硬件规格认证、NCCL 性能预测器或端到端 servi
 ### Calculator command
 
 ```sh
-kvcalc analyze --model llama-3.1-8b --batch 8 --prompt 8192 --generate 256 --block-size 16 --tp 8 --pp 2 --format markdown
-kvcalc analyze --model deepseek-v3 --mla-cache-mode absorbed --batch 8 --prompt 8192 --ep 8 --format json
+kvcalc analyze --model llama-3.1-8b --batch 1 --prompt 16 --generate 1 --tp 2 --format json
+kvcalc kv --model deepseek-v3 --mla-cache-mode absorbed --batch 1 --prompt 1 --format json
 ```
 
 ### Worked example
@@ -330,9 +331,9 @@ kvcalc analyze --model deepseek-v3 --mla-cache-mode absorbed --batch 8 --prompt 
 
 本项目当前的通用模型不替代 serving framework 的精确内存审计。滑窗、prefix sharing、encoder-decoder、speculative、hybrid SSM、量化 metadata、fusion 和 routing imbalance 都应作为显式扩展/假设，而非静默套入标准结果。
 
-## 面试题库
+## 工程验证清单
 
-以下题目用一个简洁框架回答：**scope -> formula -> substitution -> placement/primitive -> result class -> boundary**。先说你计算的是谁的 Bytes，再给公式，最后声明不能由该公式回答什么。
+以下问题使用同一个审计框架：**scope -> formula -> substitution -> placement/primitive -> result class -> boundary**。先说明计算对象和流量口径，再给公式，最后声明不能由该公式回答什么。
 
 1. **请算 Llama 3.1 8B BF16 的 KV。** 答题点：`32*2*8*128*2=131072 B=128 KiB/token`；8192 token 是 1 GiB/request；32 并发是 32 GiB cluster；TP8 strict 的讲解简化值是 4 GiB/GPU，须排除分页和其他内存。
 2. **为什么 GQA 会省 KV？** 答题点：KV heads 小于 query heads；公式用 KV heads；不要以 hidden size 或 query heads 替代。
@@ -347,4 +348,4 @@ kvcalc analyze --model deepseek-v3 --mla-cache-mode absorbed --batch 8 --prompt 
 11. **高级追问：量化 KV 为什么不等于少一半显存？** 答题点：scale/zero-point/block metadata/alignment、kernel workspace 与 allocator 都可能改变总值。
 12. **高级追问：如何把计算器接入容量运营？** 答题点：以真实 request length histogram、prefix hit、rank placement 和 memory telemetry 校准 inputs；用安全 headroom 决策，再持续用压测/线上指标校验估算。
 
-面试结束前可收束为：**“我能对已声明 layout 的字节数给 EXACT，对带宽给 LOWER_BOUND，对加入效率/startup 的时间给 ESTIMATE；真实性能仍需在相同 workload 和 placement 下 benchmark。”**
+方案评审可收束为：**“对已声明 layout 的字节数给 EXACT，对带宽给 LOWER_BOUND，对加入效率/startup 的时间给 ESTIMATE；真实性能仍需在相同 workload 和 placement 下 benchmark。”**

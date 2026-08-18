@@ -20,7 +20,7 @@ def _texts(values: Sequence[str], field_name: str) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class ExplanationEntry:
-    """One stable rule-selected explanation and interview follow-up."""
+    """One stable rule-selected explanation and validation follow-up."""
 
     id: str
     chinese_explanation: str

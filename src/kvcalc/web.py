@@ -89,7 +89,7 @@ def _show_summary(st, report: AnalysisReport) -> None:
 
 
 def _show_steps(st, report: AnalysisReport, prefixes: tuple[str, ...]) -> None:
-    """Show the seven interview-relevant fields for every selected step."""
+    """Show the seven auditable fields for every selected step."""
 
     for step in (item for item in report.steps if item.id.startswith(prefixes)):
         with st.expander(f"{step.title} · {step.id}", expanded=False):
@@ -98,7 +98,7 @@ def _show_steps(st, report: AnalysisReport, prefixes: tuple[str, ...]) -> None:
             st.markdown(f"**中间量**：`{dict(step.intermediates) if hasattr(step.intermediates, 'items') else step.intermediates}`")
             st.markdown(f"**结果**：{_result(step)}")
             st.markdown(f"**工程含义**：{step.engineering_meaning}")
-            st.markdown("**面试追问**：")
+            st.markdown("**验证问题**：")
             for follow_up_id in step.follow_up_ids:
                 entry = lookup(follow_up_id)
                 st.write(f"- {entry.follow_up_question} [{entry.id}]")
@@ -117,8 +117,8 @@ def main() -> None:
     st.title("KVCalc：LLM 推理与 KV Cache 计算器")
     st.caption("离线确定性计算，不调用 LLM；所有公式由本地 kvcalc 核心执行。")
 
-    input_tab, kv_tab, comm_tab, interview_tab = st.tabs(
-        ["模型与 Workload", "KV 结果", "通信 + 时间", "面试讲解"]
+    input_tab, kv_tab, comm_tab, detail_tab = st.tabs(
+        ["模型与 Workload", "KV 结果", "通信 + 时间", "计算详解"]
     )
     with input_tab:
         left, right = st.columns(2)
@@ -255,9 +255,9 @@ def main() -> None:
             st.info("请先计算以查看通信与时间估算。")
         else:
             _show_steps(st, report, ("communication.", "topology.", "time."))
-    with interview_tab:
+    with detail_tab:
         if report is None:
-            st.info("计算后会显示每一步的公式、工程含义和面试追问边界。")
+            st.info("计算后会显示每一步的公式、工程含义、验证问题和适用边界。")
         else:
             _show_steps(st, report, ("kv.", "communication.", "topology.", "time."))
 

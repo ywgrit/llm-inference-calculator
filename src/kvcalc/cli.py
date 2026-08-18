@@ -175,7 +175,7 @@ def build_parser() -> argparse.ArgumentParser:
     for command, help_text in (
         ("kv", "show KV-cache calculations"),
         ("comm", "show communication and topology calculations"),
-        ("analyze", "show the combined interview-oriented report"),
+        ("analyze", "show the combined auditable engineering report"),
     ):
         analysis_parser = commands.add_parser(command, help=help_text)
         _add_analysis_arguments(analysis_parser)
