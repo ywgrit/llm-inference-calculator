@@ -228,7 +228,7 @@ git log --oneline origin/main..HEAD
 git diff --name-status origin/main..HEAD
 ```
 
-Expected: clean worktree. Enforce exact equality between `git diff --name-only origin/main..HEAD` and this sorted allowlist: `README.md`; `docs/engineering-guide.md`; the dynamically resolved single deleted `docs/*handbook.md` path from the remote tree; both 2026-08-17 architecture records listed in the File Map; the 2026-08-18 cleanup spec and plan; `src/kvcalc/cli.py`; `src/kvcalc/web.py`; `src/kvcalc/explain/catalog.py`; `tests/test_docs.py`; `tests/test_cli.py`; and `tests/test_web.py`. Resolve the deleted path with `git ls-tree -r --name-only origin/main -- docs | rg 'handbook\.md$'` and require exactly one result. Fail on any missing or extra path; no calculation core, preset, packaging, or unrelated file may appear.
+Expected: clean worktree. Enforce exact equality between `git diff --name-only origin/main..HEAD` and this sorted current-path allowlist: `README.md`; `docs/engineering-guide.md`; both 2026-08-17 architecture records listed in the File Map; the 2026-08-18 cleanup spec and plan; `src/kvcalc/cli.py`; `src/kvcalc/web.py`; `src/kvcalc/explain/catalog.py`; `tests/test_docs.py`; `tests/test_cli.py`; and `tests/test_web.py`. Separately resolve the single obsolete path with `git ls-tree -r --name-only origin/main -- docs | rg 'handbook\.md$'`, require exactly one result, and require `git diff --name-status origin/main..HEAD` to contain one rename row from that path to `docs/engineering-guide.md`. Fail on any missing or extra current path or any different rename source/target; no calculation core, preset, packaging, or unrelated file may appear.
 
 - [ ] **Step 6: Recovery loop for any verification failure**
 
